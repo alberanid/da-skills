@@ -25,20 +25,26 @@ on the host (the rollback copy and evidence, kept), and the staging directory
    that must not restart, and observable behaviour (answers, routes, listening
    sockets) that must come out unchanged.
 2. Build the new files locally and show the diff against live.
-3. Copy [templates/deploy.py](templates/deploy.py) and fill in its config block.
+3. Pick the variant from the host you read in step 1:
+   [templates/deploy.py](templates/deploy.py) where `python3` >= 3.9 and
+   systemd exist, otherwise [templates/deploy.sh](templates/deploy.sh)
+   (POSIX `sh`; OpenWrt, BusyBox, Alpine; `SUPERVISOR=none` without systemd).
+   Both have the same modes, markers and output lines. Fill in only the block
+   between `>>> change config` and `<<< change config`.
    `FILES` holds each file's mode/owner and the `base`: a sha256 prefix of
    the live file you diffed against. That prefix is the **drift** guard.
-   `RELOAD` puts validators before restarts. `UNITS`, `PROTECTED_PATHS` and
-   `PROTECTED_UNITS` hold the invariants. `probes()` and `check_target()`
+   The reload step puts validators before restarts. `UNITS`, `PROTECTED_PATHS`
+   and `PROTECTED_UNITS` hold the invariants. `probes` and `check_target`
    decide whether the change worked. Leave the machinery below the block
    unchanged. A change that is more than file installs (enabling a unit,
    sysctl, a package) gets an extra step and its inverse: see
    [REFERENCE.md](REFERENCE.md).
-4. Copy [templates/run.sh](templates/run.sh) and set its paths. Set
+4. Copy [templates/run.sh](templates/run.sh) and set its paths and `SCRIPT`. Set
    `STAGE_OUT` to `<stage>/out` so the evidence is readable without root.
-5. Copy `deploy.py`, `run.sh` and the staged files into the staging directory.
+5. Copy the script, `run.sh` and the staged files into the staging directory.
    That is the only write to the host at this stage. Run
-   `python3 ~/<name>-stage/deploy.py --check` there without root.
+   `python3 ~/<name>-stage/deploy.py --check` (or `sh …/deploy.sh --check`)
+   there without root.
 
 Done when the diff has been shown, the staging directory is complete, `--check`
 prints `PASS` (or fails only on files unreadable without root), and the apply
@@ -53,8 +59,10 @@ ready-to-paste command:
 ! ssh -t <host> 'sudo sh ~/<name>-stage/run.sh'
 ```
 
+Hosts without `sudo` (OpenWrt) take `ssh root@<host> 'sh /root/<name>-stage/run.sh'`.
+
 Say which `PASS` line to expect, and that the change rolls back by itself after
-`ROLLBACK_AFTER` (default 10 min) unless accepted. Say also that if the user
+`ROLLBACK_AFTER` (default 600 s) unless accepted. Say also that if the user
 loses access, they get it back by waiting that long. The timer stays even for a
 one-line change. Size the window to the read-back, not to the change.
 
@@ -79,9 +87,11 @@ the host, or the failure is reported together with the rollback state.
 ! ssh -t <host> 'sudo python3 /root/.backups/<name>-<stamp>/deploy.py --accept'
 ```
 
-Then confirm from your side, without root: `out/ACCEPTED.json` exists,
-`systemctl is-active <name>-<stamp>-rollback.timer` reports `inactive`, and the
-live files still match. A change that only proves itself after a reboot or a
+(`sh …/deploy.sh --accept` for the sh variant.) Then confirm from your side:
+`out/ACCEPTED.json` exists, the timer is gone (`systemctl is-active
+<name>-<stamp>-rollback.timer` reports `inactive`; with `SUPERVISOR=none`,
+`--status` as root reports `"timer_active": false`), and the live files still
+match. A change that only proves itself after a reboot or a
 natural renewal (DHCP lease, RA, PPP reconnect, certificate renewal) is
 accepted with that test listed as open.
 

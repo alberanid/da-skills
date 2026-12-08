@@ -1,0 +1,520 @@
+#!/bin/sh
+# Transaction script for one staged change: <describe the change>.
+#
+# POSIX sh variant of deploy.py for hosts without Python >= 3.9 (OpenWrt,
+# BusyBox, Alpine): same modes, transaction directory, JSON markers and
+# PASS/FAIL lines. Runs as root from /root/.backups/<name>-<stamp>/, next to
+# the staged files it installs. Single use: stage a new transaction to retry.
+# Needs sha256sum, stat -c and mktemp; uses flock when present (a mkdir lock
+# otherwise), and systemd-run, or nohup+sleep without systemd, for the timer.
+#
+#   --check     read-only preflight; also from the staging directory, no root
+#   --apply     save originals, arm the timed rollback, install, reload, verify
+#   --verify    re-run the checks and rewrite verified.json
+#   --accept    verify, mark accepted, cancel the timed rollback
+#   --rollback  restore the originals; refused once accepted
+#   --status    read-only: markers and timer state
+#
+# shellcheck disable=SC2329 # modes are dispatched by name: "${MODE#--}"
+# shellcheck disable=SC2015 # "a && b || err ...": any failed step reports
+set -u
+
+# >>> change config: fill in for this change
+HOST=example                 # must equal `uname -n` on the target
+BACKUP_BASE=/root/.backups
+REQUIRE_ROOT=1
+ROLLBACK_AFTER=600           # seconds until the automatic rollback
+SUPERVISOR=auto              # systemd, none (nohup+sleep timer) or auto
+# Evidence copies of the JSON markers, owned by the staging directory's
+# owner, for read-back without root. Empty disables them.
+STAGE_OUT=                   # e.g. /home/<user>/<name>-stage/out
+# One line per file: live path, staged file next to this script, mode, owner,
+# group, base. base is a sha256 prefix (>= 12 hex) of the live file the change
+# was reviewed against, or - when the file must not exist yet; a mismatch is
+# drift and refuses the apply. Paths: [A-Za-z0-9._/@:+-] only.
+FILES='
+'
+UNITS=''                     # must be active before and after (waited for)
+PROTECTED_PATHS=''           # other files that must keep content, mode, owner
+PROTECTED_UNITS=''           # units that must not restart
+
+# Run after installing; put validators (nft -c -f, sshd -t, dnsmasq --test)
+# before the restarts. Return non-zero on failure.
+reload() {
+    : # systemctl daemon-reload && systemctl restart example.service
+}
+
+# Run after restoring the originals.
+rollback_reload() {
+    reload
+}
+
+# Without systemd, override these: OpenWrt `/etc/init.d/<svc> running`,
+# OpenRC `rc-service <svc> status`. pidof changes when a daemon restarts.
+unit_active() {
+    if [ "$SUP" = systemd ]; then
+        [ "$(systemctl is-active "$1" 2>/dev/null)" = active ]
+    else
+        pidof "$1" >/dev/null
+    fi
+}
+
+unit_start() {
+    if [ "$SUP" = systemd ]; then
+        systemctl show "$1" -p ActiveEnterTimestampMonotonic --value
+    else
+        pidof "$1" || true
+    fi
+}
+
+# Observable behaviour the change must leave unchanged: one "key value..."
+# line each, e.g. DNS answers, routes, listening sockets.
+probes() {
+    :
+}
+
+# Print the PASS text when the change does what it is for; otherwise print
+# the reason and return non-zero.
+check_target() {
+    echo 'staged files installed'
+}
+# <<< change config
+
+ROOT=$(cd "$(dirname "$0")" && pwd -P) || exit 1
+SCRIPT=$ROOT/$(basename "$0")
+TIMER=$(basename "$ROOT")-rollback
+MODE=${1:-}
+ERR=
+SUP=
+
+err() {
+    ERR=$*
+    return 1
+}
+
+now() {
+    date -u +%Y-%m-%dT%H:%M:%S+00:00
+}
+
+sha() {
+    _sha=$(sha256sum "$1") || return 1
+    printf '%s\n' "${_sha%% *}"
+}
+
+# "sha256 mode owner group", mode zero-padded to four digits.
+statof() {
+    _st=$(stat -c '%a %U %G' "$1") && _sum=$(sha "$1") || return 1
+    _mode=${_st%% *}
+    while [ ${#_mode} -lt 4 ]; do _mode=0$_mode; done
+    printf '%s %s %s\n' "$_sum" "$_mode" "${_st#* }"
+}
+
+js() {
+    printf '"%s"' "$(printf '%s' "$1" | tr -d '\000-\037' | sed 's/\\/\\\\/g; s/"/\\"/g')"
+}
+
+statjson() {
+    _sj=$(statof "$1") || return 1
+    # shellcheck disable=SC2086 # split "sha256 mode owner group"
+    set -- $_sj
+    printf '{"sha256": %s, "mode": %s, "owner": %s, "group": %s}' \
+        "$(js "$1")" "$(js "$2")" "$(js "$3")" "$(js "$4")"
+}
+
+# Calls "$1 live src mode owner group base" for every FILES line; stops at
+# the first failure.
+each_file() {
+    _cb=$1
+    while read -r _live _src _mode _owner _group _base; do
+        [ -n "$_live" ] || continue
+        "$_cb" "$_live" "$_src" "$_mode" "$_owner" "$_group" "$_base" </dev/null || return 1
+    done <<EOF
+$FILES
+EOF
+}
+
+count_files() {
+    _n=0
+    while read -r _live _rest; do
+        [ -n "$_live" ] && _n=$((_n + 1))
+    done <<EOF
+$FILES
+EOF
+    echo "$_n"
+}
+
+put() { # src live mode owner group
+    _tmp=$(mktemp "$(dirname "$2")/.$(basename "$2").XXXXXX") || return 1
+    if cp "$1" "$_tmp" && chown "$4:$5" "$_tmp" && chmod "$3" "$_tmp" && mv -f "$_tmp" "$2"; then
+        return 0
+    fi
+    rm -f "$_tmp"
+    return 1
+}
+
+save() { # name json
+    _tmp=$(mktemp "$ROOT/.$1.XXXXXX") && printf '%s\n' "$2" >"$_tmp" &&
+        chmod 600 "$_tmp" && mv -f "$_tmp" "$ROOT/$1" || { err "cannot write $1"; return; }
+    [ -n "$STAGE_OUT" ] || return 0
+    if [ -L "$STAGE_OUT" ] || [ -L "$(dirname "$STAGE_OUT")" ]; then
+        err "evidence directory is a symlink: $STAGE_OUT"
+        return
+    fi
+    _own=$(stat -c %u:%g "$(dirname "$STAGE_OUT")") || { err "no staging directory for $STAGE_OUT"; return; }
+    { [ -d "$STAGE_OUT" ] || mkdir -m 700 "$STAGE_OUT"; } && chown "$_own" "$STAGE_OUT" &&
+        _tmp=$(mktemp "$STAGE_OUT/.$1.XXXXXX") && printf '%s\n' "$2" >"$_tmp" &&
+        chown "$_own" "$_tmp" && chmod 600 "$_tmp" && mv -f "$_tmp" "$STAGE_OUT/$1" ||
+        err "cannot write $STAGE_OUT/$1"
+}
+
+invariants() {
+    for _p in $PROTECTED_PATHS; do
+        if [ -e "$_p" ]; then
+            echo "paths.$_p $(statof "$_p")"
+        else
+            echo "paths.$_p absent"
+        fi
+    done
+    for _u in $PROTECTED_UNITS; do
+        echo "unit_starts.$_u $(unit_start "$_u")"
+    done
+    probes | sed 's/^/probes./'
+}
+
+# Keys of lines in $1 missing from $2, appended to $_keys.
+diffkeys() {
+    while IFS= read -r _line; do
+        grep -Fxq -- "$_line" "$2" && continue
+        _key=${_line%% *}
+        case ", $_keys, " in
+            *", $_key, "*) ;;
+            *) _keys=${_keys:+$_keys, }$_key ;;
+        esac
+    done <"$1"
+}
+
+changed() {
+    _keys=
+    diffkeys "$1" "$2"
+    diffkeys "$2" "$1"
+    printf '%s' "$_keys"
+}
+
+wait_units() {
+    for _u in $UNITS; do
+        _try=0
+        until unit_active "$_u"; do
+            _try=$((_try + 1))
+            [ "$_try" -le 30 ] || { err "not ready after 30s: unit active: $_u"; return; }
+            sleep 1
+        done
+    done
+}
+
+timer_active() {
+    if [ "$SUP" = systemd ]; then
+        [ "$(systemctl is-active "$TIMER.timer" 2>/dev/null)" = active ]
+    else
+        [ -f "$ROOT/timer.pid" ] || return 1
+        _pid=$(cat "$ROOT/timer.pid")
+        [ -r "/proc/$_pid/cmdline" ] &&
+            tr '\000' ' ' <"/proc/$_pid/cmdline" | grep -Fq "rollback-timer $ROLLBACK_AFTER $SCRIPT"
+    fi
+}
+
+arm() {
+    if [ "$SUP" = systemd ]; then
+        _out=$(systemd-run --unit="$TIMER" --on-active="${ROLLBACK_AFTER}s" \
+            /bin/sh "$SCRIPT" --rollback 2>&1) || { err "command failed: systemd-run: $_out"; return; }
+    else
+        # fd 9 (the flock) is closed so the timer cannot hold the lock.
+        # shellcheck disable=SC2016 # expanded by the timer's own shell
+        nohup sh -c 'sleep "$1"; exec sh "$2" --rollback' rollback-timer \
+            "$ROLLBACK_AFTER" "$SCRIPT" </dev/null >>"$ROOT/rollback.log" 2>&1 9<&- &
+        echo $! >"$ROOT/timer.pid"
+    fi
+}
+
+disarm() {
+    if [ "$SUP" = systemd ]; then
+        systemctl stop "$TIMER.timer" >/dev/null 2>&1
+    elif timer_active; then
+        kill "$(cat "$ROOT/timer.pid")"
+    fi
+    _try=0
+    while timer_active; do
+        _try=$((_try + 1))
+        [ "$_try" -le 5 ] || { err "rollback timer still active: $TIMER"; return; }
+        sleep 1
+    done
+}
+
+# Serializes modes: a rollback fired by the timer waits for a running
+# --accept, then finds ACCEPTED.json and refuses.
+lock() {
+    if command -v flock >/dev/null 2>&1; then
+        exec 9<"$ROOT" && flock 9 && return 0
+        err "cannot lock $ROOT"
+        return
+    fi
+    _try=0
+    until mkdir "$ROOT/.lock" 2>/dev/null; do
+        _holder=$(cat "$ROOT/.lock/pid" 2>/dev/null)
+        if [ -n "$_holder" ] && ! kill -0 "$_holder" 2>/dev/null; then
+            rm -rf "$ROOT/.lock"
+            continue
+        fi
+        _try=$((_try + 1))
+        [ "$_try" -le 900 ] || { err "lock held: $ROOT/.lock"; return; }
+        sleep 1
+    done
+    echo $$ >"$ROOT/.lock/pid"
+    trap 'rm -rf "$ROOT/.lock"' EXIT
+}
+
+problem() {
+    PROBLEMS=${PROBLEMS:+$PROBLEMS; }$*
+}
+
+pre_file() { # live src mode owner group base
+    case $1$2 in
+        *[!A-Za-z0-9._/@:+-]*) problem "unsupported characters in path: $1"; return 0 ;;
+    esac
+    [ -f "$ROOT/$2" ] || problem "staged file missing: $2"
+    case $3 in
+        [0-7][0-7][0-7][0-7]) ;;
+        *) problem "mode must be four octal digits: $1" ;;
+    esac
+    if [ "$6" != - ]; then
+        case $6 in
+            *[!0-9a-f]*) problem "base must be >= 12 lowercase hex: $1" ;;
+            *) [ ${#6} -ge 12 ] || problem "base must be >= 12 lowercase hex: $1" ;;
+        esac
+    fi
+    if [ -L "$1" ]; then
+        problem "live path is a symlink: $1"
+    elif [ "$6" != - ]; then
+        if [ ! -f "$1" ]; then
+            problem "live file missing: $1"
+        elif ! _cur=$(sha "$1" 2>/dev/null); then
+            problem "unreadable without root: $1"
+        else
+            case $_cur in
+                "$6"*) ;;
+                *) problem "live file differs from reviewed base: $1" ;;
+            esac
+        fi
+    elif [ -e "$1" ]; then
+        problem "live file exists, expected absent: $1"
+    fi
+}
+
+preflight() {
+    PROBLEMS=
+    each_file pre_file
+    for _u in $UNITS; do
+        unit_active "$_u" || problem "unit not active: $_u"
+    done
+    if timer_active; then problem "rollback timer already armed: $TIMER"; fi
+}
+
+check() {
+    preflight
+    [ -z "$PROBLEMS" ] || { err "$PROBLEMS"; return; }
+    _nunits=0
+    for _u in $UNITS; do _nunits=$((_nunits + 1)); done
+    echo "PASS preflight: $(count_files) files match their reviewed base, $_nunits units active"
+}
+
+ver_file() { # live src mode owner group base
+    [ -f "$1" ] && [ "$(statof "$1")" = "$(sha "$ROOT/$2") $3 $4 $5" ] ||
+        { err "live file does not match staged content/mode/owner: $1"; return; }
+    FILES_JSON="${FILES_JSON:+$FILES_JSON, }$(js "$1"): $(statjson "$1")"
+}
+
+verify() {
+    [ -f "$ROOT/before.json" ] || { err "before.json missing: this transaction was never applied"; return; }
+    FILES_JSON=
+    each_file ver_file || return
+    wait_units || return
+    invariants >"$ROOT/invariants.after"
+    _diff=$(changed "$ROOT/invariants.before" "$ROOT/invariants.after")
+    [ -z "$_diff" ] || { err "invariants changed: $_diff"; return; }
+    _what=$(check_target) || { err "${_what:-check_target failed}"; return; }
+    save verified.json "{\"at\": $(js "$(now)"), \"transaction\": $(js "$ROOT"), \"target\": $(js "$_what"), \"files\": {$FILES_JSON}, \"invariants_unchanged\": true}" || return
+    echo "PASS $_what; $(count_files) files match staged, invariants unchanged"
+}
+
+save_previous() { # live src mode owner group base
+    _idx=$((_idx + 1))
+    if [ -e "$1" ]; then
+        _copy=$(printf '%02d' "$_idx")-$(basename "$1")
+        cp -p "$1" "$ROOT/previous/$_copy" || { err "cannot copy $1"; return; }
+        echo "$1 $(statof "$1") $_copy" >>"$ROOT/previous/index"
+        PREV_JSON="${PREV_JSON:+$PREV_JSON, }$(js "$1"): $(statjson "$1" | sed 's/}$//'), \"copy\": $(js "$_copy")}"
+    else
+        echo "$1 -" >>"$ROOT/previous/index"
+        PREV_JSON="${PREV_JSON:+$PREV_JSON, }$(js "$1"): null"
+    fi
+    _dir=$(dirname "$1")
+    while [ ! -e "$_dir" ]; do
+        echo "$_dir" >>"$ROOT/previous/created_dirs.tmp"
+        _dir=$(dirname "$_dir")
+    done
+}
+
+install_file() { # live src mode owner group base
+    put "$ROOT/$2" "$1" "$3" "$4" "$5" || err "cannot install $1"
+}
+
+install_all() {
+    while IFS= read -r _dir; do
+        [ -n "$_dir" ] || continue
+        mkdir -m 755 "$_dir" && chmod 755 "$_dir" || { err "cannot create $_dir"; return; }
+    done <"$ROOT/previous/created_dirs"
+    each_file install_file || return
+    _out=$(reload 2>&1) || { err "reload failed: $_out"; return; }
+    verify
+}
+
+apply() {
+    [ ! -e "$ROOT/before.json" ] || { err "transaction already used (before.json exists): stage a new one"; return; }
+    preflight
+    [ -z "$PROBLEMS" ] || { err "$PROBLEMS"; return; }
+    mkdir -m 700 "$ROOT/previous" || { err "cannot create $ROOT/previous"; return; }
+    : >"$ROOT/previous/index"
+    : >"$ROOT/previous/created_dirs.tmp"
+    _idx=0
+    PREV_JSON=
+    each_file save_previous || return
+    # A parent sorts before its subdirectories: create in this order.
+    sort -u "$ROOT/previous/created_dirs.tmp" >"$ROOT/previous/created_dirs"
+    rm -f "$ROOT/previous/created_dirs.tmp"
+    _dirs=
+    while IFS= read -r _dir; do
+        _dirs=${_dirs:+$_dirs, }$(js "$_dir")
+    done <"$ROOT/previous/created_dirs"
+    invariants >"$ROOT/invariants.before"
+    save before.json "{\"at\": $(js "$(now)"), \"previous\": {$PREV_JSON}, \"created_dirs\": [$_dirs]}" || return
+    # The dead-man's switch goes in before the first write.
+    if ! arm; then
+        _e=$ERR
+        rm -rf "$ROOT/previous" "$ROOT/before.json" "$ROOT/invariants.before"
+        err "$_e"
+        return
+    fi
+    if ! install_all; then
+        _e=$ERR
+        echo "FAIL apply: $_e; rolling back now" >&2
+        rollback || return
+        err "$_e"
+        return
+    fi
+    echo "Applied at $(now); automatic rollback ${ROLLBACK_AFTER}s after arming, unless accepted ($TIMER)"
+}
+
+accept() {
+    [ ! -e "$ROOT/ROLLED_BACK.json" ] || { err 'already rolled back: stage a new transaction'; return; }
+    verify || return
+    # The marker goes first: a timer firing between these steps then refuses.
+    save ACCEPTED.json "{\"at\": $(js "$(now)"), \"transaction\": $(js "$ROOT")}" || return
+    disarm || return
+    echo 'PASS accepted; timed rollback cancelled'
+}
+
+prev_of() { # live -> P_SHA (- when absent) P_MODE P_OWNER P_GROUP P_COPY
+    while read -r _l _s _m _o _g _c; do
+        if [ "$_l" = "$1" ]; then
+            P_SHA=$_s P_MODE=${_m:-} P_OWNER=${_o:-} P_GROUP=${_g:-} P_COPY=${_c:-}
+            return 0
+        fi
+    done <"$ROOT/previous/index"
+    err "not in previous/index: $1"
+}
+
+rb_check() { # live src ...
+    prev_of "$1" || return
+    _cur=-
+    [ ! -f "$1" ] || _cur=$(sha "$1")
+    [ "$_cur" = "$(sha "$ROOT/$2")" ] || [ "$_cur" = "$P_SHA" ] ||
+        err "changed outside this transaction, nothing restored: $1"
+}
+
+rb_restore() { # live src ...
+    prev_of "$1" || return
+    if [ "$P_SHA" = - ]; then
+        rm -f "$1" || err "cannot remove $1"
+    else
+        put "$ROOT/previous/$P_COPY" "$1" "$P_MODE" "$P_OWNER" "$P_GROUP" || err "cannot restore $1"
+    fi
+}
+
+rollback() {
+    [ ! -e "$ROOT/ACCEPTED.json" ] ||
+        { err 'accepted transaction: delete ACCEPTED.json only after deciding to roll back an accepted change'; return; }
+    if [ -e "$ROOT/ROLLED_BACK.json" ]; then
+        disarm || return
+        echo 'PASS already rolled back'
+        return 0
+    fi
+    [ -f "$ROOT/before.json" ] || { err 'before.json missing: this transaction was never applied'; return; }
+    disarm || return # a manual rollback must not race the timer
+    # Restore only what this transaction wrote: a third version is someone's
+    # manual fix, and overwriting it would be worse than leaving it.
+    each_file rb_check || return
+    each_file rb_restore || return
+    sort -r "$ROOT/previous/created_dirs" | while IFS= read -r _dir; do
+        rmdir "$_dir" 2>/dev/null || true # not empty: something else uses it now
+    done
+    _out=$(rollback_reload 2>&1) || { err "reload failed: $_out"; return; }
+    wait_units || return
+    invariants >"$ROOT/invariants.after"
+    _diff=$(changed "$ROOT/invariants.before" "$ROOT/invariants.after")
+    _list=$(printf '%s' "$_diff" | sed 's/[^,][^,]*/"&"/g; s/" */"/g')
+    save ROLLED_BACK.json "{\"at\": $(js "$(now)"), \"files_restored\": true, \"invariants_differ\": [$_list]}" || return
+    [ -z "$_diff" ] || { err "files restored, but invariants differ from before: $_diff"; return; }
+    echo 'PASS rolled back; original files restored, invariants match'
+}
+
+status() {
+    _markers=
+    for _m in before.json verified.json ACCEPTED.json ROLLED_BACK.json; do
+        [ ! -e "$ROOT/$_m" ] || _markers=${_markers:+$_markers, }\"$_m\"
+    done
+    _active=false
+    if timer_active; then _active=true; fi
+    echo "PASS status: {\"transaction\": $(js "$ROOT"), \"markers\": [$_markers], \"timer_active\": $_active}"
+}
+
+guard() {
+    [ "$(uname -n)" = "$HOST" ] || { err "wrong host: $(uname -n), expected $HOST"; return; }
+    case $SUPERVISOR in
+        systemd | none) SUP=$SUPERVISOR ;;
+        auto) if [ -d /run/systemd/system ]; then SUP=systemd; else SUP=none; fi ;;
+        *) err "SUPERVISOR must be systemd, none or auto"; return ;;
+    esac
+    [ "$MODE" != --check ] || return 0
+    [ "$REQUIRE_ROOT" != 1 ] || [ "$(id -u)" = 0 ] || { err 'run as root'; return; }
+    case $ROOT/ in
+        "$BACKUP_BASE"/?*) ;;
+        *) err "run from a mode-0700 transaction directory under $BACKUP_BASE"; return ;;
+    esac
+    case $(stat -c %a "$ROOT") in
+        *00) ;;
+        *) err "run from a mode-0700 transaction directory under $BACKUP_BASE"; return ;;
+    esac
+}
+
+case $MODE in
+    --check | --apply | --verify | --accept | --rollback | --status) ;;
+    *)
+        sed -n '2,/^set -u/p' "$0" | sed '$d; s/^# \{0,1\}//' >&2
+        exit 2
+        ;;
+esac
+umask 077
+if guard && { [ "$MODE" = --check ] || [ "$MODE" = --status ] || lock; } && "${MODE#--}"; then
+    exit 0
+fi
+echo "FAIL ${MODE#--}: $ERR"
+exit 1

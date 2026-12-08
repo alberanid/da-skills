@@ -12,8 +12,12 @@ shellcheck skills/*/templates/*.sh
 claude plugin validate .
 ```
 
-Templates run on target hosts: keep them stdlib-only and Python 3.9 compatible
-(`ruff.toml` pins `py39`), and test every behaviour change on temporary
-fixtures with systemd faked, as `tests/test_deploy_template.py` does. Bump
+Templates run on target hosts: `deploy.py` stays stdlib-only and Python 3.9
+compatible (`ruff.toml` pins `py39`); `deploy.sh` stays POSIX `sh` using only
+BusyBox applets. Both implement one contract (modes, JSON markers, PASS/FAIL
+lines), and `tests/test_staged_change.py` runs every contract test against
+each variant (Python, dash, BusyBox `sh` when `busybox` is installed) with
+stub `systemctl`/`systemd-run`. A behaviour change lands in both templates
+and in a contract test. Bump
 `version` in `.claude-plugin/plugin.json` on each release, or installed copies
 do not update.

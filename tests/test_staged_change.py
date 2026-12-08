@@ -1,0 +1,486 @@
+"""Contract tests for the staged-change templates, run against every variant.
+
+Each test fills a copy of a template the way the skill does (overrides
+appended to its "change config" block), places it in a mode-0700 transaction
+directory under a temporary backup base, and runs it as a subprocess. Stub
+systemctl/systemd-run on PATH keep the rollback timer's state, so no root,
+systemd or live host is involved. Variants: deploy.py, deploy.sh under dash,
+and deploy.sh under BusyBox sh with only BusyBox applets on PATH (no flock:
+the mkdir lock is exercised).
+"""
+import grp
+import hashlib
+import json
+import os
+import pwd
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+TEMPLATES = Path(__file__).resolve().parents[1] / 'skills/staged-change/templates'
+END = '# <<< change config\n'  # both templates close their config block with it
+OWNER = pwd.getpwuid(os.getuid()).pw_name
+GROUP = grp.getgrgid(os.getgid()).gr_name
+HOST = os.uname().nodename
+BUSYBOX = shutil.which('busybox')
+
+STUB_SYSTEMCTL = r'''#!/bin/sh
+echo "systemctl $*" >>"$STUB_STATE/calls"
+case "$1" in
+is-active)
+    case "$2" in
+    *-rollback.timer)
+        if [ -e "$STUB_STATE/armed" ]; then echo active; else echo inactive; exit 3; fi ;;
+    *) if [ -e "$STUB_STATE/down-$2" ]; then echo inactive; exit 3; fi; echo active ;;
+    esac ;;
+stop) case "$2" in *-rollback.timer) rm -f "$STUB_STATE/armed" ;; esac ;;
+show) cat "$STUB_STATE/start-$2" 2>/dev/null || echo 12345 ;;
+restart)
+    n=$(cat "$STUB_STATE/start-$2" 2>/dev/null || echo 12345)
+    echo $((n + 1)) >"$STUB_STATE/start-$2" ;;
+esac
+exit 0
+'''
+
+STUB_SYSTEMD_RUN = r'''#!/bin/sh
+echo "systemd-run $*" >>"$STUB_STATE/calls"
+[ ! -e "$STUB_STATE/fail-run" ] || { echo 'Unit already exists' >&2; exit 1; }
+if [ -e "$STUB_WATCH" ]; then cp "$STUB_WATCH" "$STUB_STATE/live-at-arming"; fi
+touch "$STUB_STATE/armed"
+'''
+
+
+class Variant:
+    """Mixin: one template variant. Subclasses set NAME, TEMPLATE, command()."""
+
+    NAME = ''
+    TEMPLATE = ''
+    SUPPORTS_SLEEP_TIMER = False
+
+    def command(self, script, mode):
+        raise NotImplementedError
+
+    def path_dirs(self):
+        return os.environ['PATH'].split(os.pathsep)
+
+    def render(self, cfg):
+        raise NotImplementedError
+
+
+class PythonVariant(Variant):
+    NAME = 'deploy.py'
+    TEMPLATE = 'deploy.py'
+
+    def command(self, script, mode):
+        return [sys.executable, str(script), mode]
+
+    def render(self, cfg):
+        files = {live: {'src': src, 'mode': mode, 'owner': OWNER, 'group': GROUP, 'base': base}
+                 for live, src, mode, base in cfg['files']}
+        probe = cfg.get('probe_file')
+        target = ("    raise Fail('service answers 503')" if cfg.get('target_fails')
+                  else "    return 'staged files installed'")
+        return '\n'.join([
+            f"HOST = {cfg['host']!r}",
+            f"BACKUP_BASE = Path({cfg['backup_base']!r})",
+            f"REQUIRE_ROOT = {cfg['require_root']!r}",
+            f"ROLLBACK_AFTER = {cfg['rollback_after']!r}",
+            f"STAGE_OUT = {cfg['stage_out']!r}",
+            f"FILES = {files!r}",
+            f"RELOAD = {cfg['reload']!r}",
+            f"UNITS = {cfg['units']!r}",
+            f"PROTECTED_PATHS = {cfg['protected_paths']!r}",
+            f"PROTECTED_UNITS = {cfg['protected_units']!r}",
+            '',
+            'def probes():',
+            (f"    return {{'answer': Path({probe!r}).read_text().strip()}}" if probe
+             else '    return {}'),
+            '',
+            'def check_target():',
+            target,
+            '',
+        ])
+
+
+class ShVariant(Variant):
+    NAME = 'deploy.sh (dash)'
+    TEMPLATE = 'deploy.sh'
+    SUPPORTS_SLEEP_TIMER = True
+    SHELL = ['dash']
+
+    def command(self, script, mode):
+        return [*self.SHELL, str(script), mode]
+
+    def render(self, cfg):
+        q = shlex.quote
+        lines = '\n'.join(f'{live} {src} {mode:04o} {OWNER} {GROUP} {base or "-"}'
+                          for live, src, mode, base in cfg['files'])
+        reload = ' && '.join(shlex.join(c) for c in cfg['reload']) or ':'
+        probe = cfg.get('probe_file')
+        target = ("echo 'service answers 503'; return 1" if cfg.get('target_fails')
+                  else "echo 'staged files installed'")
+        return '\n'.join([
+            f"HOST={q(cfg['host'])}",
+            f"BACKUP_BASE={q(cfg['backup_base'])}",
+            f"REQUIRE_ROOT={1 if cfg['require_root'] else 0}",
+            f"ROLLBACK_AFTER={cfg['rollback_after']}",
+            f"SUPERVISOR={cfg.get('supervisor', 'systemd')}",
+            f"STAGE_OUT={q(cfg['stage_out'] or '')}",
+            f"FILES={q(chr(10) + lines + chr(10))}",
+            f"UNITS={q(' '.join(cfg['units']))}",
+            f"PROTECTED_PATHS={q(' '.join(cfg['protected_paths']))}",
+            f"PROTECTED_UNITS={q(' '.join(cfg['protected_units']))}",
+            f'reload() {{ {reload}; }}',
+            (f'probes() {{ printf "answer %s\\n" "$(cat {q(probe)})"; }}' if probe
+             else 'probes() { :; }'),
+            f'check_target() {{ {target}; }}',
+            '',
+        ])
+
+
+class BusyBoxVariant(ShVariant):
+    NAME = 'deploy.sh (busybox)'
+    SHELL = ['sh']
+    bbdir = ''  # set per test: a directory of BusyBox applet links
+
+    def path_dirs(self):
+        return [self.bbdir]
+
+
+class Shared:
+    """Holder that keeps the abstract contract out of test discovery."""
+
+    class Contract(unittest.TestCase):
+        """The shared contract; subclassed once per variant."""
+
+        variant: Variant
+
+        def setUp(self):
+            self.tmp = tempfile.TemporaryDirectory()
+            base = Path(self.tmp.name)
+            self.etc = base / 'etc'
+            self.etc.mkdir()
+            self.live = self.etc / 'app.conf'
+            self.live.write_bytes(b'old\n')
+            self.live.chmod(0o640)
+            self.dropin = self.etc / 'app.service.d' / 'override.conf'
+            self.protected = self.etc / 'other.conf'
+            self.protected.write_bytes(b'keep\n')
+            self.backups = base / 'backups'
+            self.root = self.backups / 'app-20261208T100000Z'
+            self.state = base / 'state'
+            self.state.mkdir()
+            self.bin = base / 'bin'
+            self.bin.mkdir()
+            for name, body in [('systemctl', STUB_SYSTEMCTL), ('systemd-run', STUB_SYSTEMD_RUN)]:
+                (self.bin / name).write_text(body)
+                (self.bin / name).chmod(0o755)
+            if isinstance(self.variant, BusyBoxVariant):
+                bbdir = base / 'busybox'
+                bbdir.mkdir()
+                applets = subprocess.run([str(BUSYBOX), '--list'], capture_output=True, text=True,
+                                         check=True).stdout.split()
+                for applet in applets:
+                    if applet != 'flock':
+                        (bbdir / applet).symlink_to(BUSYBOX)
+                self.variant.bbdir = str(bbdir)
+            self.cfg = {
+                'host': HOST, 'backup_base': str(self.backups), 'require_root': False,
+                'rollback_after': 600, 'stage_out': None,
+                'files': [(str(self.live), 'app.conf', 0o644, self.sha(self.live)[:16]),
+                          (str(self.dropin), 'unit.conf', 0o644, '')],
+                'reload': [['systemctl', 'daemon-reload'], ['systemctl', 'restart', 'app']],
+                'units': ['app.service'], 'protected_paths': [str(self.protected)],
+                'protected_units': ['ssh.service'],
+            }
+
+        def tearDown(self):
+            subprocess.run(['pkill', '-f', str(self.root)], check=False)
+            self.tmp.cleanup()
+
+        @staticmethod
+        def sha(path):
+            return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+        def script_text(self):
+            text = (TEMPLATES / self.variant.TEMPLATE).read_text()
+            assert text.count(END) == 1
+            return text.replace(END, self.variant.render(self.cfg) + END)
+
+        def stage(self, where=None):
+            """Write the filled script and staged files into the transaction dir."""
+            where = where or self.root
+            where.mkdir(parents=True, mode=0o700, exist_ok=True)
+            script = where / self.variant.TEMPLATE
+            script.write_text(self.script_text())
+            (where / 'app.conf').write_bytes(b'new\n')
+            (where / 'unit.conf').write_bytes(b'[Service]\n')
+            return script
+
+        def run_mode(self, mode, where=None):
+            where = where or self.root
+            script = where / self.variant.TEMPLATE
+            if not script.exists():
+                self.stage(where)
+            env = dict(os.environ, STUB_STATE=str(self.state), STUB_WATCH=str(self.live),
+                       PATH=os.pathsep.join([str(self.bin), *self.variant.path_dirs()]))
+            result = subprocess.run(self.variant.command(script, mode), capture_output=True,
+                                    text=True, env=env, timeout=120, check=False)
+            return result.returncode, result.stdout, result.stderr
+
+        def ok(self, mode):
+            code, out, err = self.run_mode(mode)
+            self.assertEqual(code, 0, f'{mode}: {out}{err}')
+            self.assertRegex(out.splitlines()[-1], r'^(PASS|Applied) ')
+            return out
+
+        def fails(self, mode, text):
+            code, out, err = self.run_mode(mode)
+            self.assertEqual(code, 1, f'{mode}: {out}{err}')
+            last = out.splitlines()[-1]
+            self.assertTrue(last.startswith(f'FAIL {mode[2:]}: '), out)
+            self.assertIn(text, last)
+            return out + err
+
+        def armed(self):
+            return (self.state / 'armed').exists()
+
+        def calls(self):
+            path = self.state / 'calls'
+            return path.read_text().splitlines() if path.exists() else []
+
+        def marker(self, name):
+            return json.loads((self.root / name).read_text())
+
+        # --- apply ---------------------------------------------------------------
+
+        def test_apply_arms_timer_before_first_write(self):
+            out = self.ok('--apply')
+            self.assertIn('PASS staged files installed; 2 files match staged, invariants unchanged',
+                          out)
+            self.assertEqual((self.state / 'live-at-arming').read_bytes(), b'old\n')
+            self.assertTrue(self.armed())
+            self.assertEqual(self.live.read_bytes(), b'new\n')
+            self.assertEqual(self.live.stat().st_mode & 0o7777, 0o644)
+            self.assertEqual(self.dropin.read_bytes(), b'[Service]\n')
+            self.assertEqual(self.dropin.parent.stat().st_mode & 0o7777, 0o755)
+            before = self.marker('before.json')
+            self.assertEqual(before['previous'][str(self.live)]['mode'], '0640')
+            previous = before['previous'][str(self.live)]
+            copy = self.root / 'previous' / previous['copy']
+            self.assertEqual(previous['sha256'], self.sha(copy))
+            self.assertIsNone(before['previous'][str(self.dropin)])
+            self.assertEqual(before['created_dirs'], [str(self.dropin.parent)])
+            verified = self.marker('verified.json')
+            self.assertEqual(verified['files'][str(self.live)]['sha256'], self.sha(self.live))
+            arm = [c for c in self.calls() if c.startswith('systemd-run ')]
+            self.assertEqual(len(arm), 1)
+            self.assertIn('--on-active=600s', arm[0])
+            self.assertTrue(arm[0].endswith(' --rollback'))
+
+        def test_drift_refuses_before_any_change(self):
+            self.live.write_bytes(b'edited by hand\n')
+            self.fails('--apply', 'live file differs from reviewed base: ' + str(self.live))
+            self.assertFalse(self.armed())
+            self.assertFalse((self.root / 'before.json').exists())
+            self.assertFalse(self.dropin.exists())
+
+        def test_check_reports_bad_base_and_inactive_unit(self):
+            self.cfg['files'][0] = (str(self.live), 'app.conf', 0o644, 'abc')
+            (self.state / 'down-app.service').touch()
+            out = self.fails('--check', 'base must be >= 12')
+            self.assertIn('unit not active: app.service', out)
+
+        def test_failed_target_check_rolls_back_at_once(self):
+            self.cfg['target_fails'] = True
+            out = self.fails('--apply', 'service answers 503')
+            self.assertIn('PASS rolled back', out)
+            self.assertEqual(self.live.read_bytes(), b'old\n')
+            self.assertEqual(self.live.stat().st_mode & 0o7777, 0o640)
+            self.assertFalse(self.dropin.exists())
+            self.assertFalse(self.dropin.parent.exists())
+            self.assertFalse(self.armed())
+            self.assertEqual(self.marker('ROLLED_BACK.json')['invariants_differ'], [])
+
+        def test_failed_arming_changes_nothing_and_frees_the_transaction(self):
+            (self.state / 'fail-run').touch()
+            self.fails('--apply', 'systemd-run')
+            self.assertEqual(self.live.read_bytes(), b'old\n')
+            self.assertFalse((self.root / 'before.json').exists())
+            self.assertFalse((self.root / 'previous').exists())
+            (self.state / 'fail-run').unlink()
+            self.ok('--apply')
+
+        def test_restarting_a_protected_unit_fails_and_rolls_back(self):
+            self.cfg['protected_units'] = ['app']
+            out = self.fails('--apply', 'invariants differ from before: unit_starts.app')
+            self.assertIn('FAIL apply: invariants changed: unit_starts.app; rolling back now', out)
+            self.assertEqual(self.live.read_bytes(), b'old\n')
+            self.assertEqual(self.marker('ROLLED_BACK.json')['invariants_differ'],
+                             ['unit_starts.app'])
+
+        def test_transaction_is_single_use(self):
+            self.ok('--apply')
+            self.fails('--apply', 'transaction already used')
+
+        # --- verify --------------------------------------------------------------
+
+        def test_changed_protected_path_fails_verify(self):
+            self.ok('--apply')
+            self.protected.write_bytes(b'changed\n')
+            self.fails('--verify', 'invariants changed: paths.' + str(self.protected))
+
+        def test_changed_probe_fails_verify(self):
+            probe = Path(self.tmp.name) / 'answer'
+            probe.write_text('10.0.0.1\n')
+            self.cfg['probe_file'] = str(probe)
+            self.ok('--apply')
+            probe.write_text('10.0.0.2\n')
+            self.fails('--verify', 'invariants changed: probes.answer')
+
+        def test_verify_before_apply_refuses(self):
+            self.fails('--verify', 'before.json missing')
+
+        # --- accept --------------------------------------------------------------
+
+        def test_accept_cancels_timer_and_blocks_rollback(self):
+            self.ok('--apply')
+            out = self.ok('--accept')
+            self.assertTrue(out.endswith('PASS accepted; timed rollback cancelled\n'))
+            self.assertFalse(self.armed())
+            self.assertEqual(self.marker('ACCEPTED.json')['transaction'], str(self.root))
+            self.fails('--rollback', 'accepted transaction')
+            self.assertEqual(self.live.read_bytes(), b'new\n')
+
+        # --- rollback ------------------------------------------------------------
+
+        def test_rollback_restores_content_mode_and_removes_new_files(self):
+            self.ok('--apply')
+            out = self.ok('--rollback')
+            self.assertTrue(out.endswith('PASS rolled back; original files restored, '
+                                         'invariants match\n'))
+            self.assertEqual(self.live.read_bytes(), b'old\n')
+            self.assertEqual(self.live.stat().st_mode & 0o7777, 0o640)
+            self.assertFalse(self.dropin.exists())
+            self.assertFalse(self.dropin.parent.exists())
+            self.assertFalse(self.armed())
+            self.assertEqual(self.calls().count('systemctl restart app'), 2)
+            self.assertIn('PASS already rolled back', self.ok('--rollback'))
+            self.fails('--accept', 'already rolled back')
+
+        def test_rollback_leaves_third_party_edits_alone(self):
+            self.ok('--apply')
+            self.live.write_bytes(b'manual fix\n')
+            self.fails('--rollback', 'changed outside this transaction')
+            self.assertEqual(self.live.read_bytes(), b'manual fix\n')
+            self.assertTrue(self.dropin.exists())
+
+        # --- evidence, status, guard ---------------------------------------------
+
+        def test_evidence_copies_go_to_stage_out(self):
+            stage = Path(self.tmp.name) / 'stage'
+            stage.mkdir()
+            self.cfg['stage_out'] = str(stage / 'out')
+            self.ok('--apply')
+            self.ok('--accept')
+            for name in ['before.json', 'verified.json', 'ACCEPTED.json']:
+                copy = stage / 'out' / name
+                self.assertEqual(copy.read_bytes(), (self.root / name).read_bytes())
+                self.assertEqual(copy.stat().st_mode & 0o7777, 0o600)
+
+        def test_status_reports_markers_and_timer(self):
+            self.ok('--apply')
+            line = self.ok('--status').splitlines()[-1]
+            state = json.loads(line.removeprefix('PASS status: '))
+            self.assertEqual(state, {'transaction': str(self.root), 'timer_active': True,
+                                     'markers': ['before.json', 'verified.json']})
+
+        def test_check_runs_from_staging_dir_and_changes_nothing(self):
+            staging = Path(self.tmp.name) / 'home' / 'app-stage'
+            self.stage(staging)
+            code, out, _ = self.run_mode('--check', where=staging)
+            self.assertEqual((code, out), (0, 'PASS preflight: 2 files match their reviewed base, '
+                                              '1 units active\n'))
+            self.assertEqual(self.live.read_bytes(), b'old\n')
+            self.assertFalse(any(c.startswith('systemd-run') for c in self.calls()))
+
+        def test_wrong_host(self):
+            self.cfg['host'] = 'elsewhere'
+            code, out, _ = self.run_mode('--status')
+            self.assertEqual(code, 1)
+            self.assertEqual(out, f'FAIL status: wrong host: {HOST}, expected elsewhere\n')
+
+        def test_requires_private_transaction_dir(self):
+            self.stage()
+            self.root.chmod(0o755)
+            self.fails('--status', 'mode-0700 transaction directory')
+
+        def test_requires_transaction_dir_under_backup_base(self):
+            self.cfg['backup_base'] = str(Path(self.tmp.name) / 'elsewhere')
+            self.fails('--apply', 'mode-0700 transaction directory')
+
+        @unittest.skipIf(os.geteuid() == 0, 'running as root')
+        def test_requires_root(self):
+            self.cfg['require_root'] = True
+            self.fails('--apply', 'run as root')
+
+        def test_usage(self):
+            code, _, err = self.run_mode('--bogus')
+            self.assertEqual(code, 2)
+            self.assertIn('--apply', err)
+
+        # --- timer without systemd (sh only) -------------------------------------
+
+        def wait_for(self, predicate, timeout=20):
+            deadline = time.monotonic() + timeout
+            while time.monotonic() < deadline:
+                if predicate():
+                    return True
+                time.sleep(0.2)
+            return False
+
+        def test_sleep_timer_rolls_back_unaccepted_change(self):
+            if not self.variant.SUPPORTS_SLEEP_TIMER:
+                self.skipTest('variant needs systemd')
+            self.cfg.update(supervisor='none', rollback_after=2, units=[], protected_units=[])
+            self.ok('--apply')
+            self.assertEqual(self.live.read_bytes(), b'new\n')
+            self.assertTrue(self.wait_for((self.root / 'ROLLED_BACK.json').exists),
+                            (self.root / 'rollback.log').read_text())
+            self.assertEqual(self.live.read_bytes(), b'old\n')
+            self.assertFalse(self.dropin.exists())
+            self.assertIn('PASS rolled back', (self.root / 'rollback.log').read_text())
+
+        def test_sleep_timer_is_cancelled_by_accept(self):
+            if not self.variant.SUPPORTS_SLEEP_TIMER:
+                self.skipTest('variant needs systemd')
+            self.cfg.update(supervisor='none', rollback_after=3, units=[], protected_units=[])
+            self.ok('--apply')
+            self.assertIn('"timer_active": true', self.ok('--status'))
+            self.ok('--accept')
+            self.assertIn('"timer_active": false', self.ok('--status'))
+            time.sleep(4)
+            self.assertEqual(self.live.read_bytes(), b'new\n')
+            self.assertFalse((self.root / 'ROLLED_BACK.json').exists())
+
+
+class PythonTest(Shared.Contract):
+    variant = PythonVariant()
+
+
+class DashTest(Shared.Contract):
+    variant = ShVariant()
+
+
+@unittest.skipUnless(BUSYBOX, 'busybox not installed')
+class BusyBoxTest(Shared.Contract):
+    variant = BusyBoxVariant()
+
+
+if __name__ == '__main__':
+    unittest.main()

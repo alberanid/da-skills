@@ -3,7 +3,8 @@
 
 Runs as root from its transaction directory /root/.backups/<name>-<stamp>/,
 next to the staged files it installs. Single use: stage a new transaction to
-retry. Requires Python >= 3.9 and systemd on the host.
+retry. Requires Python >= 3.9 and systemd on the host; deploy.sh is the POSIX
+sh variant with the same modes, files and output lines.
 
   --check     read-only preflight (drift, health); runs from the staging
               directory too, without root where the files are readable
@@ -24,7 +25,6 @@ import json
 import os
 import pwd
 import shutil
-import socket
 import subprocess
 import sys
 import tempfile
@@ -32,9 +32,11 @@ import time
 import traceback
 from pathlib import Path
 
-# --- Fill in for this change ------------------------------------------------
-HOST = 'example'           # must equal socket.gethostname() on the target
-ROLLBACK_AFTER = '10m'     # systemd time span until the automatic rollback
+# >>> change config: fill in for this change
+HOST = 'example'           # must equal `uname -n` on the target
+BACKUP_BASE = Path('/root/.backups')
+REQUIRE_ROOT = True
+ROLLBACK_AFTER = 600       # seconds until the automatic rollback
 # Evidence copies (before/verified/ACCEPTED/ROLLED_BACK.json) for read-back
 # without root, owned by the staging directory's owner. None disables them.
 STAGE_OUT = None           # e.g. Path('/home/<user>/<name>-stage/out')
@@ -68,12 +70,11 @@ def check_target():
     """Assert that the change does what it is for; return the PASS text.
     Raise Fail with the reason otherwise. Use wait_for() for readiness."""
     return 'staged files installed'
-# ----------------------------------------------------------------------------
+# <<< change config
 
 
 ROOT = Path(__file__).resolve().parent
 SCRIPT = Path(__file__).resolve().name
-BACKUP_BASE = Path('/root/.backups')
 TIMER = ROOT.name + '-rollback'
 
 
@@ -293,7 +294,7 @@ def apply():
     save('before.json', {'at': now(), 'previous': previous, 'created_dirs': created,
                          'invariants': invariants()})
     try:  # the dead-man's switch goes in before the first write
-        run('systemd-run', '--unit=' + TIMER, '--on-active=' + ROLLBACK_AFTER,
+        run('systemd-run', '--unit=' + TIMER, f'--on-active={ROLLBACK_AFTER}s',
             sys.executable, str(ROOT / SCRIPT), '--rollback')
     except BaseException:
         shutil.rmtree(previous_dir)
@@ -313,7 +314,7 @@ def apply():
         print(f'FAIL apply: {exc}; rolling back now', file=sys.stderr)
         rollback()
         raise
-    print(f'Applied at {now()}; automatic rollback {ROLLBACK_AFTER} after arming, '
+    print(f'Applied at {now()}; automatic rollback {ROLLBACK_AFTER}s after arming, '
           f'unless accepted ({TIMER}.timer)')
 
 
@@ -380,11 +381,11 @@ MODES = {'--check': check, '--apply': apply, '--verify': verify, '--accept': acc
 
 
 def guard(mode):
-    if socket.gethostname() != HOST:
-        raise Fail(f'wrong host: {socket.gethostname()}, expected {HOST}')
+    if os.uname().nodename != HOST:
+        raise Fail(f'wrong host: {os.uname().nodename}, expected {HOST}')
     if mode == '--check':
         return
-    if os.geteuid() != 0:
+    if REQUIRE_ROOT and os.geteuid() != 0:
         raise Fail('run as root')
     if not ROOT.is_relative_to(BACKUP_BASE) or ROOT.stat().st_mode & 0o077:
         raise Fail(f'run from a mode-0700 transaction directory under {BACKUP_BASE}')

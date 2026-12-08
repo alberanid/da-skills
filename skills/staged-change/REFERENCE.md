@@ -4,33 +4,42 @@ Consult the section you need; [SKILL.md](SKILL.md) holds the steps.
 
 ## Transaction directory
 
-`/root/.backups/<name>-<stamp>/`, mode 0700, written only by `deploy.py`:
+`/root/.backups/<name>-<stamp>/`, mode 0700, written only by the transaction
+script. Both variants write the same JSON markers (the keys below):
 
 | Entry | Written by | Meaning |
 |---|---|---|
-| `deploy.py`, staged files | `run.sh` | the reviewed change |
+| `deploy.py` or `deploy.sh`, staged files | `run.sh` | the reviewed change |
 | `previous/` | `--apply` | originals, `NN-<basename>`, modes preserved |
-| `before.json` | `--apply` | previous hashes/modes/owners, created directories, invariants; its presence makes the transaction used |
+| `before.json` | `--apply` | `previous` (hash/mode/owner/group/copy, or null), `created_dirs`; its presence makes the transaction used |
 | `verified.json` | `--apply`, `--verify`, `--accept` | last passing verification |
 | `ACCEPTED.json` | `--accept` | blocks `--rollback` |
 | `ROLLED_BACK.json` | `--rollback` | restore done; `invariants_differ` lists what did not come back |
+
+`deploy.py` keeps the invariants inside `before.json`. `deploy.sh` keeps its
+machine state in text files instead: `previous/index`,
+`previous/created_dirs`, `invariants.before`/`invariants.after` (one
+`key value` line each), and, with `SUPERVISOR=none`, `timer.pid` and
+`rollback.log`.
 
 With `STAGE_OUT` set, each JSON file is copied there, owned by the staging
 directory's owner, mode 0600. Evidence holds hashes, modes and probe results:
 keep secret values out of `probes()` and `check_target()`.
 
-The timer is the transient unit `<name>-<stamp>-rollback.timer`, made by
-`systemd-run --on-active=<ROLLBACK_AFTER>`. When it fires it runs
-`deploy.py --rollback`, and its output goes to
+With systemd, the timer is the transient unit `<name>-<stamp>-rollback.timer`,
+made by `systemd-run --on-active=<ROLLBACK_AFTER>s`. When it fires it runs
+`--rollback`, and its output goes to
 `journalctl -u <name>-<stamp>-rollback.service`. Every mode except `--check`
-and `--status` takes an exclusive lock on the transaction directory. So a
-rollback fired by the timer while `--accept` is running waits for it, then
-finds `ACCEPTED.json` and refuses.
+and `--status` takes an exclusive lock on the transaction directory (`flock`;
+`deploy.sh` falls back to a `.lock` directory holding the PID). So a rollback
+fired by the timer while `--accept` is running waits for it, then finds
+`ACCEPTED.json` and refuses.
 
 ## Changes beyond file installs
 
-Add each extra effect as a step in `apply()` after the file installs, with its
-inverse in `rollback()`. Record its previous state in `before.json`, check it
+Add each extra effect as a step in `apply` after the file installs, with its
+inverse in `rollback`; extend `tests/test_staged_change.py` in the plugin
+repository when the step belongs in the template itself. Record its previous state in `before.json`, check it
 in `verify()`, and test both directions in a fixture.
 
 - Unit enablement: record `systemctl is-enabled`. Apply with `enable`/`disable`.
@@ -62,17 +71,31 @@ when one exists.
 
 ## Hosts without systemd or Python
 
-Without systemd (OpenWrt, BusyBox), arm the rollback with
-`setsid sh -c 'sleep 600; exec <rollback>' </dev/null >>"$T/rollback.log" 2>&1 &`
-and write its PID to the transaction directory. Disarming is `kill` of that
-PID, after checking that `/proc/<pid>/cmdline` still names the rollback. Where
-`at` exists, `echo '<rollback>' | at now + 10 minutes` is an alternative. Its
-job number serves as the handle for `atrm`.
+Use `deploy.sh`. It needs `sha256sum`, `stat -c`, `mktemp` and `pidof`, all
+BusyBox applets; check that the host's BusyBox build has them before staging
+(OpenWrt trims applets). It is tested under dash and under BusyBox `sh` with
+only BusyBox applets on `PATH`, not on a real OpenWrt image.
 
-Without Python, port the same modes and markers to a POSIX `sh` script.
-`sha256sum` replaces hashlib. `cp -p` into the transaction directory replaces
-`previous/`. Install to a temporary name followed by `mv` to keep writes
-atomic. Keep one `PASS`/`FAIL` line per mode.
+With `SUPERVISOR=none` (or `auto` on a host without `/run/systemd/system`),
+the timer is `nohup sh -c 'sleep N; exec sh deploy.sh --rollback'` in the
+background, with its PID in `timer.pid` and its output in `rollback.log`.
+Disarming kills that PID after checking that `/proc/<pid>/cmdline` still names
+the timer. The default `unit_active` and `unit_start`
+then use `pidof`, which catches a crashed or restarted daemon by name; override
+them in the config block for the host's service manager (OpenWrt
+`/etc/init.d/<svc> running`, OpenRC `rc-service <svc> status`).
+
+OpenWrt has no `sudo` and often no `bash`: run `run.sh` and the modes as
+`root` with `sh`. A `uci` change is a file under `/etc/config/`: stage the
+file itself, and reload with the service's init script
+(`/etc/init.d/network reload`).
+
+Neither timer survives a reboot: a transient systemd timer is gone after one,
+like the background `sleep`. A change that can hang the host, so that only a
+power cycle recovers it, keeps its change after that power cycle. Make it
+non-persistent first where the system allows (runtime-only `nft` or `ip`
+commands, persisted in a second transaction once proven), or keep a console at
+hand.
 
 ## Several transactions at once
 
