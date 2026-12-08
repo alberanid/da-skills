@@ -35,6 +35,26 @@ and `--status` takes an exclusive lock on the transaction directory (`flock`;
 fired by the timer while `--accept` is running waits for it, then finds
 `ACCEPTED.json` and refuses.
 
+## Validators
+
+A `FILES` entry's `validate` is a command run on the staged copy, with every
+`%s` in an argument replaced by that copy's path: `['sshd', '-t', '-f', '%s']`
+in `deploy.py`, the rest of the `FILES` line (`sshd -t -f %s`, split on
+blanks, no quoting or shell syntax) in `deploy.sh`. `--check` runs it, and
+`--apply` runs it again in its preflight, as root, before saving the originals
+or arming the timer. A non-zero exit refuses the apply with
+`validate failed: <live>: <first output line>`, or `exit <n>` when the
+validator printed nothing.
+
+It suits self-contained files: `sshd -t -f`, `visudo -cf`, `named-checkzone`,
+`nginx -t -c` for a complete `nginx.conf`. The staged copy lives in the
+transaction directory, so a validator that resolves includes or relative paths
+from the file's own directory checks the wrong tree. Run that kind (`nft -c -f
+/etc/nftables.conf` with includes, `nginx -t`, `named-checkconf`) at the start
+of the reload step instead: it then sees the installed files, and a failure
+rolls back at once. Some validators need root (`sshd -t` reads the host keys),
+so `--check` without root fails on them; the apply runs them as root.
+
 ## Changes beyond file installs
 
 Add each extra effect as a step in `apply` after the file installs, with its
@@ -50,9 +70,6 @@ in `verify()`, and test both directions in a fixture.
 - Packages: pin the exact version and record the previous one. A package
   rollback is often not clean (maintainer scripts, migrations), so say so
   before applying.
-- Validators that take a path (`nft -c -f`, `sshd -t -f`, `visudo -cf`,
-  `nginx -t -c`) can also check the staged file in `--check`, before anything
-  is installed.
 
 ## Changes that can cut the SSH session
 

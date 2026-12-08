@@ -6,7 +6,7 @@ next to the staged files it installs. Single use: stage a new transaction to
 retry. Requires Python >= 3.9 and systemd on the host; deploy.sh is the POSIX
 sh variant with the same modes, files and output lines.
 
-  --check     read-only preflight (drift, health); runs from the staging
+  --check     read-only preflight (drift, validators, health); runs from the staging
               directory too, without root where the files are readable
   --apply     save originals, arm the timed rollback, install, reload, verify;
               a failure rolls back at once
@@ -43,13 +43,17 @@ STAGE_OUT = None           # e.g. Path('/home/<user>/<name>-stage/out')
 # Live path -> staged file next to this script, its mode/owner/group, and
 # 'base': a sha256 prefix (>= 12 hex) of the live file the change was reviewed
 # against, or '' when the file must not exist yet. A mismatch is drift: the
-# apply is refused before anything changes.
+# apply is refused before anything changes. Optional 'validate': a syntax
+# check run on the staged copy by --check and by --apply before arming; '%s'
+# in an argument becomes the staged file's path. Non-zero refuses the apply.
 FILES = {
-    # '/etc/example.conf': {'src': 'example.conf', 'mode': 0o644,
-    #                       'owner': 'root', 'group': 'root', 'base': '0123456789ab'},
+    # '/etc/ssh/sshd_config': {'src': 'sshd_config', 'mode': 0o644,
+    #                          'owner': 'root', 'group': 'root', 'base': '0123456789ab',
+    #                          'validate': ['sshd', '-t', '-f', '%s']},
 }
-# Commands run after installing, and again after restoring. Put validators
-# (nft -c -f, sshd -t, nginx -t, dnsmasq --test) before the restarts.
+# Commands run after installing, and again after restoring. Validators that
+# need the installed file (a config with includes: nft -c -f, nginx -t) go
+# before the restarts.
 RELOAD = [
     # ['systemctl', 'daemon-reload'],
     # ['systemctl', 'restart', 'example.service'],
@@ -219,6 +223,28 @@ def disarm():
         raise Fail('rollback timer still active: ' + TIMER + '.timer')
 
 
+def validate(live, spec):
+    """Run the file's validator on its staged copy; the problem text, or None."""
+    command = spec.get('validate')
+    if not command:
+        return None
+    if not isinstance(command, list):
+        return 'validate must be a list of arguments: ' + live
+    if not any('%s' in arg for arg in command):
+        return 'validate needs a %s argument: ' + live
+    staged = str(ROOT / spec['src'])
+    try:
+        result = subprocess.run([arg.replace('%s', staged) for arg in command], check=False,
+                                capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return f'validate failed: {live}: {exc}'
+    if result.returncode:
+        lines = (result.stderr.strip() or result.stdout.strip()).splitlines()
+        reason = lines[0][:200] if lines else f'exit {result.returncode}'
+        return f'validate failed: {live}: {reason}'
+    return None
+
+
 def preflight():
     problems = []
     for live, spec in FILES.items():
@@ -226,6 +252,8 @@ def preflight():
         base = spec['base']
         if not (ROOT / spec['src']).is_file():
             problems.append('staged file missing: ' + spec['src'])
+        elif problem := validate(live, spec):
+            problems.append(problem)
         if base and (len(base) < 12 or set(base) - set('0123456789abcdef')):
             problems.append('base must be >= 12 lowercase hex: ' + live)
         if path.is_symlink():
@@ -252,8 +280,9 @@ def check():
     problems = preflight()
     if problems:
         raise Fail('; '.join(problems))
+    validated = sum(1 for spec in FILES.values() if spec.get('validate'))
     print(f'PASS preflight: {len(FILES)} files match their reviewed base, '
-          f'{len(UNITS)} units active')
+          f'{validated} validated, {len(UNITS)} units active')
 
 
 def verify():

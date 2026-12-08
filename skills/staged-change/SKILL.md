@@ -33,7 +33,11 @@ on the host (the rollback copy and evidence, kept), and the staging directory
    between `>>> change config` and `<<< change config`.
    `FILES` holds each file's mode/owner and the `base`: a sha256 prefix of
    the live file you diffed against. That prefix is the **drift** guard.
-   The reload step puts validators before restarts. `UNITS`, `PROTECTED_PATHS`
+   Give every file that has a syntax checker a `validate` command with `%s`
+   for the path (`sshd -t -f %s`, `visudo -cf %s`): it checks the staged copy
+   in `--check` and again before the timer is armed, so a broken file is never
+   installed. Checks that need the installed file (a config with includes) go
+   in the reload step, before the restarts. `UNITS`, `PROTECTED_PATHS`
    and `PROTECTED_UNITS` hold the invariants. `probes` and `check_target`
    decide whether the change worked. Leave the machinery below the block
    unchanged. A change that is more than file installs (enabling a unit,
@@ -47,8 +51,8 @@ on the host (the rollback copy and evidence, kept), and the staging directory
    there without root.
 
 Done when the diff has been shown, the staging directory is complete, `--check`
-prints `PASS` (or fails only on files unreadable without root), and the apply
-command is written out.
+prints `PASS` (or fails only on what needs root: unreadable files, a validator
+such as `sshd -t` that reads host keys), and the apply command is written out.
 
 ## 2. Apply
 

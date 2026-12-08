@@ -8,7 +8,8 @@
 # Needs sha256sum, stat -c and mktemp; uses flock when present (a mkdir lock
 # otherwise), and systemd-run, or nohup+sleep without systemd, for the timer.
 #
-#   --check     read-only preflight; also from the staging directory, no root
+#   --check     read-only preflight (drift, validators, health); also from the
+#               staging directory, without root
 #   --apply     save originals, arm the timed rollback, install, reload, verify
 #   --verify    re-run the checks and rewrite verified.json
 #   --accept    verify, mark accepted, cancel the timed rollback
@@ -29,16 +30,21 @@ SUPERVISOR=auto              # systemd, none (nohup+sleep timer) or auto
 # owner, for read-back without root. Empty disables them.
 STAGE_OUT=                   # e.g. /home/<user>/<name>-stage/out
 # One line per file: live path, staged file next to this script, mode, owner,
-# group, base. base is a sha256 prefix (>= 12 hex) of the live file the change
-# was reviewed against, or - when the file must not exist yet; a mismatch is
-# drift and refuses the apply. Paths: [A-Za-z0-9._/@:+-] only.
+# group, base, then optionally a validator. base is a sha256 prefix (>= 12
+# hex) of the live file the change was reviewed against, or - when the file
+# must not exist yet; a mismatch is drift and refuses the apply. The validator
+# is a syntax check run on the staged copy by --check and by --apply before
+# arming: the rest of the line, split on blanks (no quoting), with %s replaced
+# by the staged file's path. Paths: [A-Za-z0-9._/@:+-] only.
+#   /etc/ssh/sshd_config sshd_config 0644 root root 0123456789ab sshd -t -f %s
 FILES='
 '
 UNITS=''                     # must be active before and after (waited for)
 PROTECTED_PATHS=''           # other files that must keep content, mode, owner
 PROTECTED_UNITS=''           # units that must not restart
 
-# Run after installing; put validators (nft -c -f, sshd -t, dnsmasq --test)
+# Run after installing, and reload() again after restoring. Validators that
+# need the installed file (a config with includes: nft -c -f, nginx -t) go
 # before the restarts. Return non-zero on failure.
 reload() {
     : # systemctl daemon-reload && systemctl restart example.service
@@ -121,13 +127,13 @@ statjson() {
         "$(js "$1")" "$(js "$2")" "$(js "$3")" "$(js "$4")"
 }
 
-# Calls "$1 live src mode owner group base" for every FILES line; stops at
-# the first failure.
+# Calls "$1 live src mode owner group base validator" for every FILES line;
+# stops at the first failure.
 each_file() {
     _cb=$1
-    while read -r _live _src _mode _owner _group _base; do
+    while read -r _live _src _mode _owner _group _base _val; do
         [ -n "$_live" ] || continue
-        "$_cb" "$_live" "$_src" "$_mode" "$_owner" "$_group" "$_base" </dev/null || return 1
+        "$_cb" "$_live" "$_src" "$_mode" "$_owner" "$_group" "$_base" "$_val" </dev/null || return 1
     done <<EOF
 $FILES
 EOF
@@ -276,11 +282,35 @@ problem() {
     PROBLEMS=${PROBLEMS:+$PROBLEMS; }$*
 }
 
-pre_file() { # live src mode owner group base
+# Runs validator words $2 with the first %s of each word replaced by path $1.
+validate_file() (
+    _path=$1 _cmd=$2
+    set -f
+    set --
+    # shellcheck disable=SC2086 # the validator is split into words on purpose
+    for _w in $_cmd; do
+        case $_w in *%s*) _w=${_w%%"%s"*}$_path${_w#*"%s"} ;; esac
+        set -- "$@" "$_w"
+    done
+    "$@"
+)
+
+pre_file() { # live src mode owner group base validator
     case $1$2 in
         *[!A-Za-z0-9._/@:+-]*) problem "unsupported characters in path: $1"; return 0 ;;
     esac
-    [ -f "$ROOT/$2" ] || problem "staged file missing: $2"
+    if [ ! -f "$ROOT/$2" ]; then
+        problem "staged file missing: $2"
+    elif [ -n "$7" ]; then
+        case $7 in
+            *%s*)
+                VALIDATED=$((VALIDATED + 1))
+                _vout=$(validate_file "$ROOT/$2" "$7" 2>&1) ||
+                    problem "validate failed: $1: $(printf '%s\n' "${_vout:-exit $?}" | head -n 1 | cut -c 1-200)"
+                ;;
+            *) problem "validate needs a %s argument: $1" ;;
+        esac
+    fi
     case $3 in
         [0-7][0-7][0-7][0-7]) ;;
         *) problem "mode must be four octal digits: $1" ;;
@@ -311,6 +341,7 @@ pre_file() { # live src mode owner group base
 
 preflight() {
     PROBLEMS=
+    VALIDATED=0
     each_file pre_file
     for _u in $UNITS; do
         unit_active "$_u" || problem "unit not active: $_u"
@@ -323,10 +354,10 @@ check() {
     [ -z "$PROBLEMS" ] || { err "$PROBLEMS"; return; }
     _nunits=0
     for _u in $UNITS; do _nunits=$((_nunits + 1)); done
-    echo "PASS preflight: $(count_files) files match their reviewed base, $_nunits units active"
+    echo "PASS preflight: $(count_files) files match their reviewed base, $VALIDATED validated, $_nunits units active"
 }
 
-ver_file() { # live src mode owner group base
+ver_file() { # live src mode owner group base validator
     [ -f "$1" ] && [ "$(statof "$1")" = "$(sha "$ROOT/$2") $3 $4 $5" ] ||
         { err "live file does not match staged content/mode/owner: $1"; return; }
     FILES_JSON="${FILES_JSON:+$FILES_JSON, }$(js "$1"): $(statjson "$1")"
@@ -345,7 +376,7 @@ verify() {
     echo "PASS $_what; $(count_files) files match staged, invariants unchanged"
 }
 
-save_previous() { # live src mode owner group base
+save_previous() { # live src mode owner group base validator
     _idx=$((_idx + 1))
     if [ -e "$1" ]; then
         _copy=$(printf '%02d' "$_idx")-$(basename "$1")
@@ -363,7 +394,7 @@ save_previous() { # live src mode owner group base
     done
 }
 
-install_file() { # live src mode owner group base
+install_file() { # live src mode owner group base validator
     put "$ROOT/$2" "$1" "$3" "$4" "$5" || err "cannot install $1"
 }
 

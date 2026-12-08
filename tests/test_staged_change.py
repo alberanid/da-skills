@@ -54,6 +54,13 @@ if [ -e "$STUB_WATCH" ]; then cp "$STUB_WATCH" "$STUB_STATE/live-at-arming"; fi
 touch "$STUB_STATE/armed"
 '''
 
+STUB_CHECKCONF = r'''#!/bin/sh
+echo "checkconf $*" >>"$STUB_STATE/calls"
+if [ -e "$STUB_STATE/checkconf-fails" ]; then echo "line 1: unknown directive" >&2; exit 1; fi
+if [ -e "$STUB_STATE/checkconf-silent" ]; then exit 2; fi
+exit 0
+'''
+
 
 class Variant:
     """Mixin: one template variant. Subclasses set NAME, TEMPLATE, command()."""
@@ -80,8 +87,11 @@ class PythonVariant(Variant):
         return [sys.executable, str(script), mode]
 
     def render(self, cfg):
-        files = {live: {'src': src, 'mode': mode, 'owner': OWNER, 'group': GROUP, 'base': base}
-                 for live, src, mode, base in cfg['files']}
+        files = {}
+        for live, src, mode, base, *validate in cfg['files']:
+            files[live] = {'src': src, 'mode': mode, 'owner': OWNER, 'group': GROUP, 'base': base}
+            if validate:
+                files[live]['validate'] = validate[0]
         probe = cfg.get('probe_file')
         target = ("    raise Fail('service answers 503')" if cfg.get('target_fails')
                   else "    return 'staged files installed'")
@@ -118,8 +128,10 @@ class ShVariant(Variant):
 
     def render(self, cfg):
         q = shlex.quote
-        lines = '\n'.join(f'{live} {src} {mode:04o} {OWNER} {GROUP} {base or "-"}'
-                          for live, src, mode, base in cfg['files'])
+        lines = '\n'.join(
+            f'{live} {src} {mode:04o} {OWNER} {GROUP} {base or "-"} '
+            f'{" ".join(validate[0]) if validate else ""}'.rstrip()
+            for live, src, mode, base, *validate in cfg['files'])
         reload = ' && '.join(shlex.join(c) for c in cfg['reload']) or ':'
         probe = cfg.get('probe_file')
         target = ("echo 'service answers 503'; return 1" if cfg.get('target_fails')
@@ -177,7 +189,8 @@ class Shared:
             self.state.mkdir()
             self.bin = base / 'bin'
             self.bin.mkdir()
-            for name, body in [('systemctl', STUB_SYSTEMCTL), ('systemd-run', STUB_SYSTEMD_RUN)]:
+            for name, body in [('systemctl', STUB_SYSTEMCTL), ('systemd-run', STUB_SYSTEMD_RUN),
+                               ('checkconf', STUB_CHECKCONF)]:
                 (self.bin / name).write_text(body)
                 (self.bin / name).chmod(0o755)
             if isinstance(self.variant, BusyBoxVariant):
@@ -187,7 +200,7 @@ class Shared:
                                          check=True).stdout.split()
                 for applet in applets:
                     if applet != 'flock':
-                        (bbdir / applet).symlink_to(BUSYBOX)
+                        (bbdir / applet).symlink_to(str(BUSYBOX))
                 self.variant.bbdir = str(bbdir)
             self.cfg = {
                 'host': HOST, 'backup_base': str(self.backups), 'require_root': False,
@@ -324,6 +337,42 @@ class Shared:
             self.assertEqual(self.marker('ROLLED_BACK.json')['invariants_differ'],
                              ['unit_starts.app'])
 
+        def validate_live(self, *command):
+            self.cfg['files'][0] = (*self.cfg['files'][0], list(command))
+
+        def test_validator_checks_staged_copy_before_arming(self):
+            self.validate_live('checkconf', '-f', '%s')
+            out = self.ok('--check')
+            self.assertEqual(out, 'PASS preflight: 2 files match their reviewed base, '
+                                  '1 validated, 1 units active\n')
+            self.ok('--apply')
+            calls = self.calls()
+            run = f'checkconf -f {self.root}/app.conf'
+            self.assertEqual(calls.count(run), 2)
+            arm = next(i for i, c in enumerate(calls) if c.startswith('systemd-run '))
+            self.assertLess(max(i for i, c in enumerate(calls) if c == run), arm)
+
+        def test_failed_validator_refuses_before_any_change(self):
+            self.validate_live('checkconf', '-f', '%s')
+            (self.state / 'checkconf-fails').touch()
+            self.fails('--apply', f'validate failed: {self.live}: line 1: unknown directive')
+            self.assertFalse(self.armed())
+            self.assertFalse((self.root / 'before.json').exists())
+            self.assertEqual(self.live.read_bytes(), b'old\n')
+            self.assertFalse(self.dropin.exists())
+
+        def test_silent_validator_reports_exit_status(self):
+            self.validate_live('checkconf', '%s')
+            (self.state / 'checkconf-silent').touch()
+            self.fails('--check', f'validate failed: {self.live}: exit 2')
+
+        def test_validator_needs_placeholder_and_an_installed_command(self):
+            self.validate_live('checkconf', '-f')
+            self.cfg['files'][1] = (*self.cfg['files'][1], ['no-such-checker', '%s'])
+            out = self.fails('--check', f'validate needs a %s argument: {self.live}')
+            self.assertIn(f'validate failed: {self.dropin}: ', out)
+            self.assertNotIn('checkconf', '\n'.join(self.calls()))
+
         def test_transaction_is_single_use(self):
             self.ok('--apply')
             self.fails('--apply', 'transaction already used')
@@ -405,7 +454,7 @@ class Shared:
             self.stage(staging)
             code, out, _ = self.run_mode('--check', where=staging)
             self.assertEqual((code, out), (0, 'PASS preflight: 2 files match their reviewed base, '
-                                              '1 units active\n'))
+                                              '0 validated, 1 units active\n'))
             self.assertEqual(self.live.read_bytes(), b'old\n')
             self.assertFalse(any(c.startswith('systemd-run') for c in self.calls()))
 
