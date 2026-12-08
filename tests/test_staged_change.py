@@ -15,6 +15,7 @@ import os
 import pwd
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -29,6 +30,11 @@ OWNER = pwd.getpwuid(os.getuid()).pw_name
 GROUP = grp.getgrgid(os.getgid()).gr_name
 HOST = os.uname().nodename
 BUSYBOX = shutil.which('busybox')
+# Every external command deploy.sh runs; REFERENCE.md lists the same set. The
+# BusyBox variant gets these applets and nothing else, so a new dependency on a
+# trimmed build (OpenWrt, Ubuntu's busybox without nohup) fails here first.
+APPLETS = ('basename cat chmod chown cp cut date dirname grep head id mkdir mktemp mv pidof '
+           'rm rmdir sed sh sha256sum sleep sort stat tr uname').split()
 
 STUB_SYSTEMCTL = r'''#!/bin/sh
 echo "systemctl $*" >>"$STUB_STATE/calls"
@@ -58,7 +64,7 @@ echo "systemd-run $*" >>"$STUB_STATE/calls"
 [ ! -e "$STUB_STATE/fail-run" ] || { echo 'Unit already exists' >&2; exit 1; }
 [ -e "$STUB_STATE/live-at-arming" ] || [ ! -e "$STUB_WATCH" ] ||
     cp "$STUB_WATCH" "$STUB_STATE/live-at-arming"
-touch "$STUB_STATE/armed-${1#--unit=}"
+: >"$STUB_STATE/armed-${1#--unit=}"
 '''
 
 STUB_CHECKCONF = r'''#!/bin/sh
@@ -211,11 +217,13 @@ class Shared:
             if isinstance(self.variant, BusyBoxVariant):
                 bbdir = base / 'busybox'
                 bbdir.mkdir()
-                applets = subprocess.run([str(BUSYBOX), '--list'], capture_output=True, text=True,
-                                         check=True).stdout.split()
-                for applet in applets:
-                    if applet != 'flock':
-                        (bbdir / applet).symlink_to(str(BUSYBOX))
+                built = subprocess.run([str(BUSYBOX), '--list'], capture_output=True, text=True,
+                                       check=True).stdout.split()
+                missing = sorted(set(APPLETS) - set(built))
+                if missing:
+                    self.fail(f'this busybox lacks applets deploy.sh needs: {missing}')
+                for applet in APPLETS:
+                    (bbdir / applet).symlink_to(str(BUSYBOX))
                 self.variant.bbdir = str(bbdir)
             self.cfg = {
                 'host': HOST, 'scope': 'system', 'owner': OWNER,
@@ -616,6 +624,17 @@ class Shared:
             self.assertEqual(self.live.read_bytes(), b'old\n')
             self.assertFalse(self.dropin.exists())
             self.assertIn('PASS rolled back', (self.root / 'rollback.log').read_text())
+
+        def test_sleep_timer_survives_hangup(self):
+            if not self.variant.SUPPORTS_SLEEP_TIMER:
+                self.skipTest('variant needs systemd')
+            self.cfg.update(supervisor='none', rollback_after=2, units=[], protected_units=[])
+            self.ok('--apply')
+            pid = int((self.root / 'timer.id').read_text().split()[0])
+            os.kill(pid, signal.SIGHUP)  # what the session's end delivers
+            self.assertTrue(self.wait_for((self.root / 'ROLLED_BACK.json').exists),
+                            (self.root / 'rollback.log').read_text())
+            self.assertEqual(self.live.read_bytes(), b'old\n')
 
         def test_sleep_timer_is_extended(self):
             if not self.variant.SUPPORTS_SLEEP_TIMER:

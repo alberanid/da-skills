@@ -6,8 +6,9 @@
 # PASS/FAIL lines. Runs from BACKUP_BASE/<name>-<stamp>/, next to the staged
 # files it installs: as root in system scope, as the files' owner in user
 # scope. Single use: stage a new transaction to retry.
-# Needs sha256sum, stat -c and mktemp; uses flock when present (a mkdir lock
-# otherwise), and systemd-run, or nohup+sleep without systemd, for the timer.
+# Needs only the BusyBox applets listed in REFERENCE.md; uses flock when
+# present (a mkdir lock otherwise), and systemd-run, or a background sleep
+# without systemd, for the timer.
 #
 #   --check     read-only preflight (drift, validators, health); also from the
 #               staging directory, without root
@@ -34,7 +35,7 @@ SCOPE=system
 BACKUP_BASE=/root/.backups
 REQUIRE_ROOT=1               # system scope; user scope refuses root
 ROLLBACK_AFTER=600           # seconds until the automatic rollback
-SUPERVISOR=auto              # systemd, none (nohup+sleep timer) or auto
+SUPERVISOR=auto              # systemd, none (background sleep timer) or auto
 # Evidence copies of the JSON markers, owned by the staging directory's
 # owner, for read-back without root. Empty disables them.
 STAGE_OUT=                   # e.g. /home/<user>/<name>-stage/out
@@ -271,9 +272,11 @@ arm() { # seconds generation; records the timer in timer.id and timer.json
         _out=$(srun --unit="$_unit" --on-active="${1}s" --timer-property=AccuracySec=1s \
             /bin/sh "$SCRIPT" --rollback 2>&1) || { err "command failed: systemd-run: $_out"; return; }
     else
-        # fd 9 (the flock) is closed so the timer cannot hold the lock.
+        # SIGHUP stays ignored across exec, so the timer outlives the session
+        # (nohup is missing from some BusyBox builds). fd 9 (the flock) is
+        # closed so the timer cannot hold the lock.
         # shellcheck disable=SC2016 # expanded by the timer's own shell
-        nohup sh -c 'sleep "$1"; exec sh "$2" --rollback' rollback-timer \
+        sh -c 'trap "" HUP; sleep "$1"; exec sh "$2" --rollback' rollback-timer \
             "$1" "$SCRIPT" </dev/null >>"$ROOT/rollback.log" 2>&1 9<&- &
         _unit=$!
     fi

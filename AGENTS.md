@@ -18,7 +18,8 @@ two in step.
 
 Templates run on target hosts: `deploy.py` stays stdlib-only and Python 3.9
 compatible (`ruff.toml` pins `py39`); `deploy.sh` stays POSIX `sh` using only
-BusyBox applets. Both implement one contract (modes, JSON markers, PASS/FAIL
+BusyBox applets: the `APPLETS` list in the tests and the one in REFERENCE.md
+name them, and change together. Both implement one contract (modes, JSON markers, PASS/FAIL
 lines), and `tests/test_staged_change.py` runs every contract test against
 each variant (Python, dash, BusyBox `sh` when `busybox` is installed) with
 stub `systemctl`/`systemd-run`. A behaviour change lands in both templates

@@ -122,14 +122,21 @@ when one exists.
 
 ## Hosts without systemd or Python
 
-Use `deploy.sh`. It needs `sha256sum`, `stat -c`, `mktemp` and `pidof`, all
-BusyBox applets; check that the host's BusyBox build has them before staging
-(OpenWrt trims applets). It is tested under dash and under BusyBox `sh` with
-only BusyBox applets on `PATH`, not on a real OpenWrt image.
+Use `deploy.sh`. Besides shell builtins it runs `basename cat chmod chown cp
+cut date dirname grep head id mkdir mktemp mv pidof rm rmdir sed sha256sum
+sleep sort stat tr uname` (`flock` when present), all BusyBox applets. Builds
+trim applets (OpenWrt; Ubuntu's 1.37 has no `nohup`), so check before staging:
+
+```sh
+for a in basename cat chmod chown cp cut date dirname grep head id mkdir mktemp mv pidof rm rmdir sed sha256sum sleep sort stat tr uname; do command -v "$a" >/dev/null || echo "missing $a"; done
+```
+
+It is tested under dash and under BusyBox `sh` with exactly these applets on
+`PATH`, not on a real OpenWrt image.
 
 With `SUPERVISOR=none` (or `auto` on a host without `/run/systemd/system`),
-the timer is `nohup sh -c 'sleep N; exec sh deploy.sh --rollback'` in the
-background, with its PID in `timer.id` and its output in `rollback.log`.
+the timer is `sh -c 'trap "" HUP; sleep N; exec sh deploy.sh --rollback'` in
+the background, with its PID in `timer.id` and its output in `rollback.log`.
 Disarming kills that PID after checking that `/proc/<pid>/cmdline` still names
 the timer. The default `unit_active` and `unit_start`
 then use `pidof`, which catches a crashed or restarted daemon by name; override
