@@ -11,6 +11,19 @@ Agent skills for Claude Code, packaged as one plugin.
 On older Claude Code: `/plugin marketplace add alberanid/da-skills`, then
 `/plugin install da-skills@da-skills`.
 
+Other harnesses read the same skill directories (the
+[Agent Skills](https://agentskills.io/specification) format) from
+`~/.agents/skills/` for every project, or `.agents/skills/` in one repository:
+Codex, OpenCode, pi and omp. Clone the repository and link each skill:
+
+```sh
+git clone https://github.com/alberanid/da-skills ~/src/da-skills
+mkdir -p ~/.agents/skills
+ln -s ~/src/da-skills/skills/staged-change ~/.agents/skills/staged-change
+```
+
+`git pull` updates it. The evals run only under Claude Code.
+
 ## Skills
 
 ### staged-change

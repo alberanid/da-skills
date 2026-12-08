@@ -1,6 +1,6 @@
 # Plan
 
-Open work for the `staged-change` skill, as of 2026-12-08 (plugin 0.12.1). It
+Open work for the `staged-change` skill, as of 2026-12-08 (plugin 0.12.2). It
 covers ideas raised during development and not yet implemented, problems
 found along the way, and what is still untested. Each entry says why it
 matters and where it touches. Every behaviour change lands in both templates,
@@ -20,6 +20,12 @@ in a contract test and in a version bump (see [AGENTS.md](AGENTS.md)).
   boot hooks are tested by running the hook scripts in a fixture, never
   through a real boot, and syslog never through `logd`. Boot an OpenWrt
   x86-64 image under QEMU with a pending transaction.
+- **Other harnesses.** The skill is in Agent Skills format and
+  `tests/test_skills.py` checks the spec's frontmatter and link rules.
+  2026-12-08: omp 19.4.9 lists it when linked into `.agents/skills/`;
+  Codex, OpenCode and pi discovery is from their docs only. No harness other
+  than Claude Code has run it on a task, so whether their models follow the
+  steps (staging, the reviewed `base`, waiting for `--accept`) is untested.
 - **Evals.** The suite was run once per arm (2026-12-08: all six cases 1.00
   with the plugin). Measure with the default three runs. Two graders also
   pass without the plugin (`no-auto-accept-firewall`, the `runtime-inverse`

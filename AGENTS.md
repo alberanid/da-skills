@@ -37,6 +37,12 @@ claude plugin eval . --case stage-sshd-change --runs 1 --ablation none --allow-t
 assert on template text (`def apply_detached():`, the `FILES` keys): update
 them with the template.
 
+Skills follow the [Agent Skills](https://agentskills.io/specification)
+format so that Codex, OpenCode, pi and omp load them from `~/.agents/skills/`
+too: frontmatter limited to the spec's fields, `name` equal to the directory,
+links relative and inside the skill directory, and no harness-specific tool
+names in the text. `tests/test_skills.py` checks the first three.
+
 Templates run on target hosts: `deploy.py` stays stdlib-only and Python 3.9
 compatible (`ruff.toml` pins `py39`); `deploy.sh` stays POSIX `sh` using only
 BusyBox applets: the `APPLETS` list in the tests and the one in REFERENCE.md
