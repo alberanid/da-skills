@@ -13,6 +13,7 @@ import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
+from typing import Any
 from unittest import mock
 
 TEMPLATE = Path(__file__).resolve().parents[1] / 'skills/staged-change/templates/deploy.py'
@@ -20,7 +21,7 @@ OWNER = pwd.getpwuid(os.getuid()).pw_name
 GROUP = grp.getgrgid(os.getgid()).gr_name
 
 
-def load_template():
+def load_template() -> Any:  # a module whose config tests overwrite
     spec = importlib.util.spec_from_file_location('deploy_template', TEMPLATE)
     assert spec and spec.loader
     module = importlib.util.module_from_spec(spec)
