@@ -20,6 +20,7 @@ import sys
 import tempfile
 import time
 import unittest
+from datetime import datetime
 from pathlib import Path
 
 TEMPLATES = Path(__file__).resolve().parents[1] / 'skills/staged-change/templates'
@@ -34,11 +35,14 @@ echo "systemctl $*" >>"$STUB_STATE/calls"
 case "$1" in
 is-active)
     case "$2" in
-    *-rollback.timer)
-        if [ -e "$STUB_STATE/armed" ]; then echo active; else echo inactive; exit 3; fi ;;
+    *.timer)
+        [ -e "$STUB_STATE/armed-${2%.timer}" ] || { echo inactive; exit 3; }
+        echo active ;;
     *) if [ -e "$STUB_STATE/down-$2" ]; then echo inactive; exit 3; fi; echo active ;;
     esac ;;
-stop) case "$2" in *-rollback.timer) rm -f "$STUB_STATE/armed" ;; esac ;;
+stop)
+    [ ! -e "$STUB_STATE/stuck-${2%.timer}" ] || exit 0
+    rm -f "$STUB_STATE/armed-${2%.timer}" ;;
 show) cat "$STUB_STATE/start-$2" 2>/dev/null || echo 12345 ;;
 restart)
     n=$(cat "$STUB_STATE/start-$2" 2>/dev/null || echo 12345)
@@ -50,8 +54,9 @@ exit 0
 STUB_SYSTEMD_RUN = r'''#!/bin/sh
 echo "systemd-run $*" >>"$STUB_STATE/calls"
 [ ! -e "$STUB_STATE/fail-run" ] || { echo 'Unit already exists' >&2; exit 1; }
-if [ -e "$STUB_WATCH" ]; then cp "$STUB_WATCH" "$STUB_STATE/live-at-arming"; fi
-touch "$STUB_STATE/armed"
+[ -e "$STUB_STATE/live-at-arming" ] || [ ! -e "$STUB_WATCH" ] ||
+    cp "$STUB_WATCH" "$STUB_STATE/live-at-arming"
+touch "$STUB_STATE/armed-${1#--unit=}"
 '''
 
 STUB_CHECKCONF = r'''#!/bin/sh
@@ -235,25 +240,26 @@ class Shared:
             (where / 'unit.conf').write_bytes(b'[Service]\n')
             return script
 
-        def run_mode(self, mode, where=None):
+        def run_mode(self, mode, *args, where=None):
             where = where or self.root
             script = where / self.variant.TEMPLATE
             if not script.exists():
                 self.stage(where)
             env = dict(os.environ, STUB_STATE=str(self.state), STUB_WATCH=str(self.live),
                        PATH=os.pathsep.join([str(self.bin), *self.variant.path_dirs()]))
-            result = subprocess.run(self.variant.command(script, mode), capture_output=True,
-                                    text=True, env=env, timeout=120, check=False)
+            result = subprocess.run([*self.variant.command(script, mode), *args],
+                                    capture_output=True, text=True, env=env, timeout=120,
+                                    check=False)
             return result.returncode, result.stdout, result.stderr
 
-        def ok(self, mode):
-            code, out, err = self.run_mode(mode)
+        def ok(self, mode, *args):
+            code, out, err = self.run_mode(mode, *args)
             self.assertEqual(code, 0, f'{mode}: {out}{err}')
             self.assertRegex(out.splitlines()[-1], r'^(PASS|Applied) ')
             return out
 
-        def fails(self, mode, text):
-            code, out, err = self.run_mode(mode)
+        def fails(self, mode, text, *args):
+            code, out, err = self.run_mode(mode, *args)
             self.assertEqual(code, 1, f'{mode}: {out}{err}')
             last = out.splitlines()[-1]
             self.assertTrue(last.startswith(f'FAIL {mode[2:]}: '), out)
@@ -261,7 +267,7 @@ class Shared:
             return out + err
 
         def armed(self):
-            return (self.state / 'armed').exists()
+            return sorted(p.name.removeprefix('armed-') for p in self.state.glob('armed-*'))
 
         def calls(self):
             path = self.state / 'calls'
@@ -406,6 +412,62 @@ class Shared:
             self.fails('--rollback', 'accepted transaction')
             self.assertEqual(self.live.read_bytes(), b'new\n')
 
+        # --- extend --------------------------------------------------------------
+
+        def test_extend_arms_new_timer_before_stopping_old(self):
+            self.ok('--apply')
+            unit = self.root.name + '-rollback'
+            self.assertEqual(self.armed(), [unit])
+            out = self.ok('--extend', '900')
+            self.assertEqual(self.armed(), [unit + '-1'])
+            calls = self.calls()
+            arm = next(i for i, c in enumerate(calls)
+                       if c.startswith(f'systemd-run --unit={unit}-1 --on-active=900s '))
+            self.assertLess(arm, calls.index(f'systemctl stop {unit}.timer'))
+            timer = self.marker('timer.json')
+            self.assertEqual((timer['timer'], timer['generation'], timer['seconds']),
+                             (unit + '-1', 1, 900))
+            self.assertEqual(out, f"PASS extended: automatic rollback at {timer['rollback_at']} "
+                                  f"unless accepted ({unit}-1{self.unit_suffix()})\n")
+            self.assertEqual(self.status()['rollback_at'], timer['rollback_at'])
+            self.ok('--extend')
+            self.assertEqual(self.armed(), [unit + '-2'])
+            self.assertEqual(self.marker('timer.json')['seconds'], 600)
+            self.ok('--accept')
+            self.assertEqual(self.armed(), [])
+
+        def unit_suffix(self):
+            return '.timer' if isinstance(self.variant, PythonVariant) else ''
+
+        def test_extend_refuses_outside_the_pending_window(self):
+            self.fails('--extend', 'before.json missing')
+            self.ok('--apply')
+            self.fails('--extend', 'seconds must be a positive integer: 0', '0')
+            self.fails('--extend', 'seconds must be a positive integer: 5m', '5m')
+            (self.state / f'armed-{self.root.name}-rollback').unlink()
+            self.fails('--extend', 'no armed rollback timer')
+            self.ok('--rollback')
+            self.fails('--extend', 'already rolled back')
+
+        def test_extend_after_accept_refuses(self):
+            self.ok('--apply')
+            self.ok('--accept')
+            self.fails('--extend', 'accepted: no rollback to extend')
+
+        def test_failed_rearm_keeps_the_old_timer(self):
+            self.ok('--apply')
+            (self.state / 'fail-run').touch()
+            self.fails('--extend', 'systemd-run', '900')
+            self.assertEqual(self.armed(), [self.root.name + '-rollback'])
+            self.assertEqual(self.marker('timer.json')['generation'], 0)
+
+        def test_old_timer_that_will_not_stop_is_reported(self):
+            self.ok('--apply')
+            unit = self.root.name + '-rollback'
+            (self.state / f'stuck-{unit}').touch()
+            self.fails('--extend', f'previous timer still active: {unit}', '900')
+            self.assertEqual(self.armed(), [unit, unit + '-1'])
+
         # --- rollback ------------------------------------------------------------
 
         def test_rollback_restores_content_mode_and_removes_new_files(self):
@@ -442,12 +504,19 @@ class Shared:
                 self.assertEqual(copy.read_bytes(), (self.root / name).read_bytes())
                 self.assertEqual(copy.stat().st_mode & 0o7777, 0o600)
 
+        def status(self):
+            line = self.ok('--status').splitlines()[-1]
+            return json.loads(line.removeprefix('PASS status: '))
+
         def test_status_reports_markers_and_timer(self):
             self.ok('--apply')
-            line = self.ok('--status').splitlines()[-1]
-            state = json.loads(line.removeprefix('PASS status: '))
+            state = self.status()
+            rollback_at = datetime.fromisoformat(state.pop('rollback_at'))
             self.assertEqual(state, {'transaction': str(self.root), 'timer_active': True,
                                      'markers': ['before.json', 'verified.json']})
+            self.assertAlmostEqual(rollback_at.timestamp(), time.time() + 600, delta=30)
+            self.ok('--accept')
+            self.assertEqual(self.status()['rollback_at'], None)
 
         def test_check_runs_from_staging_dir_and_changes_nothing(self):
             staging = Path(self.tmp.name) / 'home' / 'app-stage'
@@ -479,9 +548,10 @@ class Shared:
             self.fails('--apply', 'run as root')
 
         def test_usage(self):
-            code, _, err = self.run_mode('--bogus')
-            self.assertEqual(code, 2)
-            self.assertIn('--apply', err)
+            for args in [('--bogus',), ('--status', 'extra'), ('--extend', '60', 'extra')]:
+                code, _, err = self.run_mode(*args)
+                self.assertEqual(code, 2, args)
+                self.assertIn('--extend [SECONDS]', err)
 
         # --- timer without systemd (sh only) -------------------------------------
 
@@ -504,6 +574,19 @@ class Shared:
             self.assertEqual(self.live.read_bytes(), b'old\n')
             self.assertFalse(self.dropin.exists())
             self.assertIn('PASS rolled back', (self.root / 'rollback.log').read_text())
+
+        def test_sleep_timer_is_extended(self):
+            if not self.variant.SUPPORTS_SLEEP_TIMER:
+                self.skipTest('variant needs systemd')
+            self.cfg.update(supervisor='none', rollback_after=2, units=[], protected_units=[])
+            self.ok('--apply')
+            self.ok('--extend', '5')
+            time.sleep(3)
+            self.assertEqual(self.live.read_bytes(), b'new\n')
+            self.assertFalse((self.root / 'ROLLED_BACK.json').exists())
+            self.assertTrue(self.wait_for((self.root / 'ROLLED_BACK.json').exists),
+                            (self.root / 'rollback.log').read_text())
+            self.assertEqual(self.live.read_bytes(), b'old\n')
 
         def test_sleep_timer_is_cancelled_by_accept(self):
             if not self.variant.SUPPORTS_SLEEP_TIMER:

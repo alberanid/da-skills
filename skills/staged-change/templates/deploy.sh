@@ -12,9 +12,12 @@
 #               staging directory, without root
 #   --apply     save originals, arm the timed rollback, install, reload, verify
 #   --verify    re-run the checks and rewrite verified.json
+#   --extend [SECONDS]
+#               re-arm the timed rollback SECONDS (default ROLLBACK_AFTER) from
+#               now: the new timer is armed before the old one is cancelled
 #   --accept    verify, mark accepted, cancel the timed rollback
 #   --rollback  restore the originals; refused once accepted
-#   --status    read-only: markers and timer state
+#   --status    read-only: markers, timer state and rollback time
 #
 # shellcheck disable=SC2329 # modes are dispatched by name: "${MODE#--}"
 # shellcheck disable=SC2015 # "a && b || err ...": any failed step reports
@@ -90,6 +93,7 @@ ROOT=$(cd "$(dirname "$0")" && pwd -P) || exit 1
 SCRIPT=$ROOT/$(basename "$0")
 TIMER=$(basename "$ROOT")-rollback
 MODE=${1:-}
+ARG=${2:-}
 ERR=
 SUP=
 
@@ -100,6 +104,10 @@ err() {
 
 now() {
     date -u +%Y-%m-%dT%H:%M:%S+00:00
+}
+
+iso() { # epoch seconds
+    date -u -d "@$1" +%Y-%m-%dT%H:%M:%S+00:00
 }
 
 sha() {
@@ -217,40 +225,57 @@ wait_units() {
     done
 }
 
-timer_active() {
+# The armed timer from timer.id ("id generation rollback_at"): a unit name
+# with systemd, the PID of the background sleep without. --extend replaces it.
+timer_rec() {
+    TIMER_ID=$TIMER TIMER_GEN=0 TIMER_AT=
+    [ ! -f "$ROOT/timer.id" ] || read -r TIMER_ID TIMER_GEN TIMER_AT <"$ROOT/timer.id"
+}
+
+timer_active() { # [id]
+    if [ $# -eq 0 ]; then timer_rec; set -- "$TIMER_ID"; fi
     if [ "$SUP" = systemd ]; then
-        [ "$(systemctl is-active "$TIMER.timer" 2>/dev/null)" = active ]
+        [ "$(systemctl is-active "$1.timer" 2>/dev/null)" = active ]
     else
-        [ -f "$ROOT/timer.pid" ] || return 1
-        _pid=$(cat "$ROOT/timer.pid")
-        [ -r "/proc/$_pid/cmdline" ] &&
-            tr '\000' ' ' <"/proc/$_pid/cmdline" | grep -Fq "rollback-timer $ROLLBACK_AFTER $SCRIPT"
+        case $1 in '' | *[!0-9]*) return 1 ;; esac
+        [ -r "/proc/$1/cmdline" ] || return 1
+        case $(tr '\000' ' ' <"/proc/$1/cmdline") in
+            *"rollback-timer "*" $SCRIPT "*) return 0 ;;
+        esac
+        return 1
     fi
 }
 
-arm() {
+arm() { # seconds generation; records the timer in timer.id and timer.json
+    _unit=$TIMER
+    [ "$2" = 0 ] || _unit=$TIMER-$2
+    _armed=$(date -u +%s)
     if [ "$SUP" = systemd ]; then
-        _out=$(systemd-run --unit="$TIMER" --on-active="${ROLLBACK_AFTER}s" \
+        _out=$(systemd-run --unit="$_unit" --on-active="${1}s" \
             /bin/sh "$SCRIPT" --rollback 2>&1) || { err "command failed: systemd-run: $_out"; return; }
     else
         # fd 9 (the flock) is closed so the timer cannot hold the lock.
         # shellcheck disable=SC2016 # expanded by the timer's own shell
         nohup sh -c 'sleep "$1"; exec sh "$2" --rollback' rollback-timer \
-            "$ROLLBACK_AFTER" "$SCRIPT" </dev/null >>"$ROOT/rollback.log" 2>&1 9<&- &
-        echo $! >"$ROOT/timer.pid"
+            "$1" "$SCRIPT" </dev/null >>"$ROOT/rollback.log" 2>&1 9<&- &
+        _unit=$!
     fi
+    _at=$(iso $((_armed + $1))) && printf '%s %s %s\n' "$_unit" "$2" "$_at" >"$ROOT/timer.id.tmp" &&
+        mv -f "$ROOT/timer.id.tmp" "$ROOT/timer.id" || { err "cannot record timer $_unit"; return; }
+    save timer.json "{\"timer\": $(js "$_unit"), \"generation\": $2, \"seconds\": $1, \"armed_at\": $(js "$(iso "$_armed")"), \"rollback_at\": $(js "$_at")}"
 }
 
-disarm() {
+disarm() { # [id]
+    if [ $# -eq 0 ]; then timer_rec; set -- "$TIMER_ID"; fi
     if [ "$SUP" = systemd ]; then
-        systemctl stop "$TIMER.timer" >/dev/null 2>&1
-    elif timer_active; then
-        kill "$(cat "$ROOT/timer.pid")"
+        systemctl stop "$1.timer" >/dev/null 2>&1
+    elif timer_active "$1"; then
+        kill "$1"
     fi
     _try=0
-    while timer_active; do
+    while timer_active "$1"; do
         _try=$((_try + 1))
-        [ "$_try" -le 5 ] || { err "rollback timer still active: $TIMER"; return; }
+        [ "$_try" -le 5 ] || { err "rollback timer still active: $1"; return; }
         sleep 1
     done
 }
@@ -428,7 +453,7 @@ apply() {
     invariants >"$ROOT/invariants.before"
     save before.json "{\"at\": $(js "$(now)"), \"previous\": {$PREV_JSON}, \"created_dirs\": [$_dirs]}" || return
     # The dead-man's switch goes in before the first write.
-    if ! arm; then
+    if ! arm "$ROLLBACK_AFTER" 0; then
         _e=$ERR
         rm -rf "$ROOT/previous" "$ROOT/before.json" "$ROOT/invariants.before"
         err "$_e"
@@ -441,7 +466,28 @@ apply() {
         err "$_e"
         return
     fi
-    echo "Applied at $(now); automatic rollback ${ROLLBACK_AFTER}s after arming, unless accepted ($TIMER)"
+    timer_rec
+    echo "Applied at $(now); automatic rollback at $TIMER_AT (${ROLLBACK_AFTER}s after arming) unless accepted ($TIMER_ID)"
+}
+
+extend() {
+    _secs=${ARG:-$ROLLBACK_AFTER}
+    case $_secs in
+        '' | 0* | *[!0-9]*) err "seconds must be a positive integer: $_secs"; return ;;
+    esac
+    [ -f "$ROOT/before.json" ] || { err 'before.json missing: this transaction was never applied'; return; }
+    [ ! -e "$ROOT/ACCEPTED.json" ] || { err 'accepted: no rollback to extend'; return; }
+    [ ! -e "$ROOT/ROLLED_BACK.json" ] || { err 'already rolled back: stage a new transaction'; return; }
+    timer_rec
+    _old=$TIMER_ID _old_at=$TIMER_AT
+    timer_active "$_old" || { err 'no armed rollback timer: it fired or was cancelled'; return; }
+    # The new timer goes in before the old one is stopped: no unarmed gap.
+    # Should the old one fire meanwhile, its rollback waits for this lock.
+    arm "$_secs" $((TIMER_GEN + 1)) || return
+    disarm "$_old" ||
+        { err "previous timer still active: $_old still rolls back at ${_old_at:-its original time}"; return; }
+    timer_rec
+    echo "PASS extended: automatic rollback at $TIMER_AT unless accepted ($TIMER_ID)"
 }
 
 accept() {
@@ -512,9 +558,10 @@ status() {
     for _m in before.json verified.json ACCEPTED.json ROLLED_BACK.json; do
         [ ! -e "$ROOT/$_m" ] || _markers=${_markers:+$_markers, }\"$_m\"
     done
-    _active=false
-    if timer_active; then _active=true; fi
-    echo "PASS status: {\"transaction\": $(js "$ROOT"), \"markers\": [$_markers], \"timer_active\": $_active}"
+    _active=false _at=null
+    timer_rec
+    if timer_active "$TIMER_ID"; then _active=true _at=$(js "$TIMER_AT"); fi
+    echo "PASS status: {\"transaction\": $(js "$ROOT"), \"markers\": [$_markers], \"timer_active\": $_active, \"rollback_at\": $_at}"
 }
 
 guard() {
@@ -536,8 +583,8 @@ guard() {
     esac
 }
 
-case $MODE in
-    --check | --apply | --verify | --accept | --rollback | --status) ;;
+case $MODE:$# in
+    --check:1 | --apply:1 | --verify:1 | --accept:1 | --rollback:1 | --status:1 | --extend:[12]) ;;
     *)
         sed -n '2,/^set -u/p' "$0" | sed '$d; s/^# \{0,1\}//' >&2
         exit 2

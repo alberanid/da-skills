@@ -12,6 +12,7 @@ script. Both variants write the same JSON markers (the keys below):
 | `deploy.py` or `deploy.sh`, staged files | `run.sh` | the reviewed change |
 | `previous/` | `--apply` | originals, `NN-<basename>`, modes preserved |
 | `before.json` | `--apply` | `previous` (hash/mode/owner/group/copy, or null), `created_dirs`; its presence makes the transaction used |
+| `timer.json` | `--apply`, `--extend` | armed timer (unit, or PID without systemd), `generation`, `seconds`, `armed_at`, `rollback_at` |
 | `verified.json` | `--apply`, `--verify`, `--accept` | last passing verification |
 | `ACCEPTED.json` | `--accept` | blocks `--rollback` |
 | `ROLLED_BACK.json` | `--rollback` | restore done; `invariants_differ` lists what did not come back |
@@ -19,8 +20,8 @@ script. Both variants write the same JSON markers (the keys below):
 `deploy.py` keeps the invariants inside `before.json`. `deploy.sh` keeps its
 machine state in text files instead: `previous/index`,
 `previous/created_dirs`, `invariants.before`/`invariants.after` (one
-`key value` line each), and, with `SUPERVISOR=none`, `timer.pid` and
-`rollback.log`.
+`key value` line each), `timer.id` (`id generation rollback_at`), and, with
+`SUPERVISOR=none`, `rollback.log`.
 
 With `STAGE_OUT` set, each JSON file is copied there, owned by the staging
 directory's owner, mode 0600. Evidence holds hashes, modes and probe results:
@@ -29,7 +30,17 @@ keep secret values out of `probes()` and `check_target()`.
 With systemd, the timer is the transient unit `<name>-<stamp>-rollback.timer`,
 made by `systemd-run --on-active=<ROLLBACK_AFTER>s`. When it fires it runs
 `--rollback`, and its output goes to
-`journalctl -u <name>-<stamp>-rollback.service`. Every mode except `--check`
+`journalctl -u <name>-<stamp>-rollback.service`.
+
+`--extend [SECONDS]` re-arms the rollback SECONDS (default `ROLLBACK_AFTER`)
+from now. It arms generation N+1 (`<name>-<stamp>-rollback-<N>`, or a new
+`sleep` process) and only then stops the old timer, so the change is never
+unprotected. It refuses after acceptance or rollback, and when no timer is
+armed (one that already fired cannot be revived: stage a new transaction). If
+the old timer will not stop, it fails and names the old rollback time, which
+still holds.
+
+Every mode except `--check`
 and `--status` takes an exclusive lock on the transaction directory (`flock`;
 `deploy.sh` falls back to a `.lock` directory holding the PID). So a rollback
 fired by the timer while `--accept` is running waits for it, then finds
@@ -95,7 +106,7 @@ only BusyBox applets on `PATH`, not on a real OpenWrt image.
 
 With `SUPERVISOR=none` (or `auto` on a host without `/run/systemd/system`),
 the timer is `nohup sh -c 'sleep N; exec sh deploy.sh --rollback'` in the
-background, with its PID in `timer.pid` and its output in `rollback.log`.
+background, with its PID in `timer.id` and its output in `rollback.log`.
 Disarming kills that PID after checking that `/proc/<pid>/cmdline` still names
 the timer. The default `unit_active` and `unit_start`
 then use `pidof`, which catches a crashed or restarted daemon by name; override
@@ -134,8 +145,8 @@ back first, newest first.
 - **Drift at apply** (`differs from reviewed base`): someone changed the file
   after review. Re-read it, rebuild and re-diff, and stage a new transaction.
 - **Timer fired during read-back**: `ROLLED_BACK.json` exists, and accept
-  refuses. Stage a new transaction with a longer `ROLLBACK_AFTER` if the
-  read-back needs one.
+  refuses. Stage a new transaction, and use `--extend` before `rollback_at`
+  next time the read-back runs long.
 - **Rollback refused, `changed outside this transaction`**: a third version is
   live, probably a manual fix. The script restores nothing. The originals are
   in `previous/`. Decide by hand.

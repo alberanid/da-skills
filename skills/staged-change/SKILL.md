@@ -68,7 +68,8 @@ Hosts without `sudo` (OpenWrt) take `ssh root@<host> 'sh /root/<name>-stage/run.
 Say which `PASS` line to expect, and that the change rolls back by itself after
 `ROLLBACK_AFTER` (default 600 s) unless accepted. Say also that if the user
 loses access, they get it back by waiting that long. The timer stays even for a
-one-line change. Size the window to the read-back, not to the change.
+one-line change. Size the window to the read-back, not to the change. The
+`Applied` line and `out/timer.json` give the rollback time.
 
 ## 3. Read back
 
@@ -76,6 +77,13 @@ Verify from your side with read-only commands. The script's `PASS` only proves
 what the host sees of itself. Check `out/verified.json`, the hashes, modes and
 unit state. Then test the function the change is for **from where it matters**:
 another network segment, the VPN, the public side, a real client.
+
+When the read-back needs more time than is left, give the extend command
+before `rollback_at`; the new window counts from when it runs:
+
+```sh
+! ssh -t <host> 'sudo python3 /root/.backups/<name>-<stamp>/deploy.py --extend 900'
+```
 
 If a check fails or differs from the staged intent, and apply already failed,
 it has rolled back on its own. Otherwise let the timer fire, or give the
@@ -92,9 +100,10 @@ the host, or the failure is reported together with the rollback state.
 ```
 
 (`sh …/deploy.sh --accept` for the sh variant.) Then confirm from your side:
-`out/ACCEPTED.json` exists, the timer is gone (`systemctl is-active
-<name>-<stamp>-rollback.timer` reports `inactive`; with `SUPERVISOR=none`,
-`--status` as root reports `"timer_active": false`), and the live files still
+`out/ACCEPTED.json` exists, the timer is gone (`systemctl is-active <timer>`
+reports `inactive` for the timer named in `out/timer.json`; with
+`SUPERVISOR=none`, `--status` as root reports `"timer_active": false`), and
+the live files still
 match. A change that only proves itself after a reboot or a
 natural renewal (DHCP lease, RA, PPP reconnect, certificate renewal) is
 accepted with that test listed as open.

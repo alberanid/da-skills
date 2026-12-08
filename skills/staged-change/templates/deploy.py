@@ -11,9 +11,12 @@ sh variant with the same modes, files and output lines.
   --apply     save originals, arm the timed rollback, install, reload, verify;
               a failure rolls back at once
   --verify    re-run the checks and rewrite verified.json
+  --extend [SECONDS]
+              re-arm the timed rollback SECONDS (default ROLLBACK_AFTER) from
+              now: the new timer is armed before the old one is cancelled
   --accept    verify, mark accepted, cancel the timed rollback
   --rollback  restore the originals; refused once accepted
-  --status    read-only: markers and timer state
+  --status    read-only: markers, timer state and rollback time
 
 Every mode ends on one PASS or FAIL line; FAIL exits 1.
 """
@@ -94,8 +97,9 @@ def run(*args, check=True, timeout=60):
     return result.stdout.strip()
 
 
-def now():
-    return datetime.datetime.now(datetime.timezone.utc).isoformat(timespec='seconds')
+def now(after=0):
+    moment = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(seconds=after)
+    return moment.isoformat(timespec='seconds')
 
 
 def sha(path):
@@ -213,14 +217,33 @@ def missing_parents(path):
     return missing
 
 
-def timer_active():
-    return run('systemctl', 'is-active', TIMER + '.timer', check=False) == 'active'
+def timer_state():
+    """timer.json: the armed timer's unit, generation and rollback time."""
+    path = ROOT / 'timer.json'
+    return json.loads(path.read_text()) if path.exists() else {'timer': TIMER, 'generation': 0}
 
 
-def disarm():
-    run('systemctl', 'stop', TIMER + '.timer', check=False)
-    if timer_active():
-        raise Fail('rollback timer still active: ' + TIMER + '.timer')
+def timer_active(unit=None):
+    unit = unit or timer_state()['timer']
+    return run('systemctl', 'is-active', unit + '.timer', check=False) == 'active'
+
+
+def arm(seconds, generation):
+    """Arm a timer that runs --rollback after `seconds`; record it in timer.json."""
+    unit = TIMER if generation == 0 else f'{TIMER}-{generation}'
+    run('systemd-run', '--unit=' + unit, f'--on-active={seconds}s',
+        sys.executable, str(ROOT / SCRIPT), '--rollback')
+    state = {'timer': unit, 'generation': generation, 'seconds': seconds,
+             'armed_at': now(), 'rollback_at': now(seconds)}
+    save('timer.json', state)
+    return state
+
+
+def disarm(unit=None):
+    unit = unit or timer_state()['timer']
+    run('systemctl', 'stop', unit + '.timer', check=False)
+    if timer_active(unit):
+        raise Fail('rollback timer still active: ' + unit + '.timer')
 
 
 def validate(live, spec):
@@ -323,8 +346,7 @@ def apply():
     save('before.json', {'at': now(), 'previous': previous, 'created_dirs': created,
                          'invariants': invariants()})
     try:  # the dead-man's switch goes in before the first write
-        run('systemd-run', '--unit=' + TIMER, f'--on-active={ROLLBACK_AFTER}s',
-            sys.executable, str(ROOT / SCRIPT), '--rollback')
+        timer = arm(ROLLBACK_AFTER, 0)
     except BaseException:
         shutil.rmtree(previous_dir)
         (ROOT / 'before.json').unlink()
@@ -343,8 +365,31 @@ def apply():
         print(f'FAIL apply: {exc}; rolling back now', file=sys.stderr)
         rollback()
         raise
-    print(f'Applied at {now()}; automatic rollback {ROLLBACK_AFTER}s after arming, '
-          f'unless accepted ({TIMER}.timer)')
+    print(f"Applied at {now()}; automatic rollback at {timer['rollback_at']} "
+          f"({ROLLBACK_AFTER}s after arming) unless accepted ({timer['timer']}.timer)")
+
+
+def extend(seconds=None):
+    seconds = str(ROLLBACK_AFTER) if seconds is None else seconds
+    if not (seconds.isascii() and seconds.isdigit() and seconds[0] != '0'):
+        raise Fail('seconds must be a positive integer: ' + seconds)
+    load('before.json')
+    if (ROOT / 'ACCEPTED.json').exists():
+        raise Fail('accepted: no rollback to extend')
+    if (ROOT / 'ROLLED_BACK.json').exists():
+        raise Fail('already rolled back: stage a new transaction')
+    old = timer_state()
+    if not timer_active(old['timer']):
+        raise Fail('no armed rollback timer: it fired or was cancelled')
+    # The new timer goes in before the old one is stopped: no unarmed gap.
+    # Should the old one fire meanwhile, its rollback waits for this lock.
+    new = arm(int(seconds), old['generation'] + 1)
+    run('systemctl', 'stop', old['timer'] + '.timer', check=False)
+    if timer_active(old['timer']):
+        raise Fail(f"previous timer still active: {old['timer']}.timer still rolls back "
+                   f"at {old.get('rollback_at', 'its original time')}")
+    print(f"PASS extended: automatic rollback at {new['rollback_at']} unless accepted "
+          f"({new['timer']}.timer)")
 
 
 def accept():
@@ -401,12 +446,15 @@ def rollback():
 def status():
     markers = [m for m in ['before.json', 'verified.json', 'ACCEPTED.json', 'ROLLED_BACK.json']
                if (ROOT / m).exists()]
-    state = {'transaction': str(ROOT), 'markers': markers, 'timer_active': timer_active()}
+    timer = timer_state()
+    active = timer_active(timer['timer'])
+    state = {'transaction': str(ROOT), 'markers': markers, 'timer_active': active,
+             'rollback_at': timer.get('rollback_at') if active else None}
     print('PASS status: ' + json.dumps(state))
 
 
-MODES = {'--check': check, '--apply': apply, '--verify': verify, '--accept': accept,
-         '--rollback': rollback, '--status': status}
+MODES = {'--check': check, '--apply': apply, '--verify': verify, '--extend': extend,
+         '--accept': accept, '--rollback': rollback, '--status': status}
 
 
 def guard(mode):
@@ -421,7 +469,7 @@ def guard(mode):
 
 
 def main(argv):
-    if len(argv) != 2 or argv[1] not in MODES:
+    if len(argv) < 2 or argv[1] not in MODES or len(argv) > (3 if argv[1] == '--extend' else 2):
         print(__doc__, file=sys.stderr)
         return 2
     os.umask(0o077)
@@ -432,7 +480,7 @@ def main(argv):
             # --accept, then sees ACCEPTED.json and refuses.
             lock = os.open(ROOT, os.O_RDONLY)
             fcntl.flock(lock, fcntl.LOCK_EX)
-        MODES[argv[1]]()
+        MODES[argv[1]](*argv[2:])
     except Fail as exc:
         print(f'FAIL {argv[1][2:]}: {exc}')
         return 1
