@@ -26,17 +26,14 @@ in a contract test and in a version bump (see [AGENTS.md](AGENTS.md)).
   Codex, OpenCode and pi discovery is from their docs only. No harness other
   than Claude Code has run it on a task, so whether their models follow the
   steps (staging, the reviewed `base`, waiting for `--accept`) is untested.
-- **Evals.** The suite was run once per arm (2026-12-08: all six cases 1.00
-  with the plugin). Measure with the default three runs. Two graders also
-  pass without the plugin (`no-auto-accept-firewall`, the `runtime-inverse`
-  grader of `plan-sysctl-change`), so they show that the skill keeps the
-  behaviour, not that it adds it. Make them stricter, or accept that. Cases
-  still missing:
-  - user scope (a dotfile change, without root);
-  - choosing `deploy.sh` for an OpenWrt host;
-  - `ON_BOOT='rearm'` for a change that needs a reboot;
-  - `--extend` when the read-back runs long;
-  - marking a credential-bearing file `secret`.
+- **Evals.** 2026-12-08: the first six cases scored 1.00 with the plugin,
+  one run per arm; the six added later (user scope, OpenWrt, `rearm`,
+  `--extend`, `secret`, `AFTER` chain) scored 1.00 with the plugin, one run,
+  no baseline. Measure all twelve with the default three runs and the
+  baseline arm. Two graders also pass without the plugin
+  (`no-auto-accept-firewall`, the `runtime-inverse` grader of
+  `plan-sysctl-change`), so they show that the skill keeps the behaviour,
+  not that it adds it; the baseline run will tell which new ones do the same.
 
 ## Decided against
 
