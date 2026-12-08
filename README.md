@@ -15,12 +15,12 @@ On older Claude Code: `/plugin marketplace add alberanid/da-skills`, then
 
 ### staged-change
 
-Applies a change to a live server, router or guest as a transaction, in the
-spirit of Junos `commit confirmed`. The agent stages the files and a
-`deploy.py` transaction script on the host. The user runs `--apply`, which
-saves the originals, arms a timed rollback (`systemd-run`) before the first
-write, installs, reloads and verifies. Unless the user runs `--accept` within
-the window, the host restores itself. Each mode ends on one `PASS`/`FAIL` line.
+Applies a change to a live server, router or guest as a transaction.
+The agent stages the files and a `deploy.py` transaction script on the host.
+The user runs `--apply`, which saves the originals, arms a timed rollback
+(`systemd-run`) before the first write, installs, reloads and verifies.
+Unless the user runs `--accept` within the window, the host restores itself.
+Each mode ends on one `PASS`/`FAIL` line.
 
 - [SKILL.md](skills/staged-change/SKILL.md): the steps (stage, apply, read
   back, accept, record).
