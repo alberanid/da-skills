@@ -1,0 +1,45 @@
+name: checks
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: ruff
+        run: pipx run ruff==0.17.4 check .
+      - name: shellcheck
+        run: shellcheck skills/*/templates/*.sh
+      - name: sh syntax
+        run: for f in skills/*/templates/*.sh; do dash -n "$f"; done
+      - name: plugin manifest
+        run: npx --yes @anthropic-ai/claude-code plugin validate --strict .
+
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # deploy.py's floor (3.9) and a current release.
+        python: ['3.9', '3.14']
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: busybox
+        # Without it the BusyBox variant is skipped, not failed.
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq busybox
+          busybox true
+      - name: contract tests
+        run: pipx run uv run --no-project --python '${{ matrix.python }}' python -m unittest discover -s tests -v

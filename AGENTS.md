@@ -9,8 +9,12 @@ Checks, from the repository root:
 python3 -m unittest discover -s tests
 ruff check .
 shellcheck skills/*/templates/*.sh
-claude plugin validate .
+claude plugin validate --strict .
 ```
+
+`.github/workflows/checks.yml` runs the same checks on every push and pull
+request, with the tests on Python 3.9 and 3.14 and BusyBox installed. Keep the
+two in step.
 
 Templates run on target hosts: `deploy.py` stays stdlib-only and Python 3.9
 compatible (`ruff.toml` pins `py39`); `deploy.sh` stays POSIX `sh` using only
