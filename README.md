@@ -33,8 +33,11 @@ the window, the host restores itself. Each mode ends on one `PASS`/`FAIL` line.
   which copies the staging directory into the transaction directory.
 
 Per-file validators run on the staged copy before anything changes,
-`--extend` moves the rollback deadline, and a user scope covers changes to a
-user's own files and `systemctl --user` units without root.
+`--extend` moves the rollback deadline, a boot hook rolls back a change still
+pending after a reboot (or re-arms once for a change that needs one), an
+opt-in expiry policy accepts a change that still verifies, and a user scope
+covers changes to a user's own files and `systemctl --user` units without
+root.
 - [REFERENCE.md](skills/staged-change/REFERENCE.md): extra state, hosts without
   systemd/Python, SSH-cutting changes, failure modes.
 

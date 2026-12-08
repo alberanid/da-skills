@@ -20,6 +20,8 @@
 #   --accept    verify, mark accepted, cancel the timed rollback
 #   --rollback  restore the originals; refused once accepted
 #   --status    read-only: markers, timer state and rollback time
+#   --expire    run by the timer: ON_EXPIRY decides between rollback and accept
+#   --boot      run at boot while the change is pending: ON_BOOT decides
 #
 # shellcheck disable=SC2329 # modes are dispatched by name: "${MODE#--}"
 # shellcheck disable=SC2015 # "a && b || err ...": any failed step reports
@@ -35,6 +37,17 @@ SCOPE=system
 BACKUP_BASE=/root/.backups
 REQUIRE_ROOT=1               # system scope; user scope refuses root
 ROLLBACK_AFTER=600           # seconds until the automatic rollback
+# When the timer fires unaccepted: rollback, or verify (accept if --verify
+# passes, roll back if not). verify needs probes(); it cannot see a change
+# that cuts remote access while the host still looks healthy to itself, so it
+# is only for changes that cannot cut that access.
+ON_EXPIRY=rollback
+# A reboot ends the timer. While the change is pending, a boot hook then
+# rolls it back (rollback), or re-arms a full window once and rolls back on
+# any later boot (rearm: for a change read back after an intended reboot).
+# off installs no hook; the hook needs systemd, so hosts without it take off.
+ON_BOOT=rollback
+BOOT_UNIT_DIR=               # empty: /etc/systemd/system, or ~/.config/systemd/user
 SUPERVISOR=auto              # systemd, none (background sleep timer) or auto
 # Evidence copies of the JSON markers, owned by the staging directory's
 # owner, for read-back without root. Empty disables them.
@@ -99,6 +112,8 @@ check_target() {
 ROOT=$(cd "$(dirname "$0")" && pwd -P) || exit 1
 SCRIPT=$ROOT/$(basename "$0")
 TIMER=$(basename "$ROOT")-rollback
+BOOT_UNIT=$(basename "$ROOT")-boot.service
+if [ "$SCOPE" = user ]; then BOOT_TARGET=default.target; else BOOT_TARGET=multi-user.target; fi
 MODE=${1:-}
 ARG=${2:-}
 ERR=
@@ -121,6 +136,10 @@ srun() {
 
 now() {
     date -u +%Y-%m-%dT%H:%M:%S+00:00
+}
+
+boot_id() {
+    cat /proc/sys/kernel/random/boot_id 2>/dev/null || true
 }
 
 iso() { # epoch seconds
@@ -231,6 +250,18 @@ changed() {
     printf '%s' "$_keys"
 }
 
+# Changed invariant keys. Unit start times only compare within one boot.
+invariant_changes() {
+    invariants >"$ROOT/invariants.after"
+    if [ "$(cat "$ROOT/boot_id" 2>/dev/null)" = "$(boot_id)" ]; then
+        changed "$ROOT/invariants.before" "$ROOT/invariants.after"
+        return
+    fi
+    grep -v '^unit_starts\.' "$ROOT/invariants.before" >"$ROOT/invariants.before.reboot"
+    grep -v '^unit_starts\.' "$ROOT/invariants.after" >"$ROOT/invariants.after.reboot"
+    changed "$ROOT/invariants.before.reboot" "$ROOT/invariants.after.reboot"
+}
+
 wait_units() {
     for _u in $UNITS; do
         _try=0
@@ -270,19 +301,49 @@ arm() { # seconds generation; records the timer in timer.id and timer.json
     if [ "$SUP" = systemd ]; then
         # AccuracySec: systemd may otherwise fire up to a minute after rollback_at.
         _out=$(srun --unit="$_unit" --on-active="${1}s" --timer-property=AccuracySec=1s \
-            /bin/sh "$SCRIPT" --rollback 2>&1) || { err "command failed: systemd-run: $_out"; return; }
+            /bin/sh "$SCRIPT" --expire 2>&1) || { err "command failed: systemd-run: $_out"; return; }
     else
         # SIGHUP stays ignored across exec, so the timer outlives the session
         # (nohup is missing from some BusyBox builds). fd 9 (the flock) is
         # closed so the timer cannot hold the lock.
         # shellcheck disable=SC2016 # expanded by the timer's own shell
-        sh -c 'trap "" HUP; sleep "$1"; exec sh "$2" --rollback' rollback-timer \
+        sh -c 'trap "" HUP; sleep "$1"; exec sh "$2" --expire' rollback-timer \
             "$1" "$SCRIPT" </dev/null >>"$ROOT/rollback.log" 2>&1 9<&- &
         _unit=$!
     fi
     _at=$(iso $((_armed + $1))) && printf '%s %s %s\n' "$_unit" "$2" "$_at" >"$ROOT/timer.id.tmp" &&
         mv -f "$ROOT/timer.id.tmp" "$ROOT/timer.id" || { err "cannot record timer $_unit"; return; }
     save timer.json "{\"timer\": $(js "$_unit"), \"generation\": $2, \"seconds\": $1, \"armed_at\": $(js "$(iso "$_armed")"), \"rollback_at\": $(js "$_at")}"
+}
+
+boot_paths() {
+    _units=$BOOT_UNIT_DIR
+    if [ -z "$_units" ]; then
+        if [ "$SCOPE" = user ]; then _units=$HOME/.config/systemd/user; else _units=/etc/systemd/system; fi
+    fi
+    BOOT_FILE=$_units/$BOOT_UNIT
+    BOOT_LINK=$_units/$BOOT_TARGET.wants/$BOOT_UNIT
+}
+
+# Enables a oneshot unit that runs --boot at the next boot. Written as files
+# only: the running manager need not load it, so no daemon-reload.
+boot_install() {
+    boot_paths
+    _esc=$(printf '%s' "$SCRIPT" | sed 's/%/%%/g')
+    mkdir -p "$(dirname "$BOOT_LINK")" &&
+        _tmp=$(mktemp "$(dirname "$BOOT_FILE")/.$BOOT_UNIT.XXXXXX") || { err "cannot install boot hook $BOOT_FILE"; return; }
+    if printf '[Unit]\nDescription=staged-change boot check for %s\nConditionPathExists=%s\nAfter=%s\n\n[Service]\nType=oneshot\nExecStart=/bin/sh "%s" --boot\n' \
+        "$(basename "$ROOT")" "$_esc" "$BOOT_TARGET" "$_esc" >"$_tmp" && chmod 644 "$_tmp" && mv -f "$_tmp" "$BOOT_FILE" &&
+        { [ -L "$BOOT_LINK" ] || ln -s "$BOOT_FILE" "$BOOT_LINK"; }; then
+        return 0
+    fi
+    rm -f "$_tmp"
+    err "cannot install boot hook $BOOT_FILE"
+}
+
+boot_remove() {
+    boot_paths
+    rm -f "$BOOT_LINK" "$BOOT_FILE" || err "cannot remove boot hook $BOOT_FILE"
 }
 
 disarm() { # [id]
@@ -394,6 +455,12 @@ preflight() {
         unit_active "$_u" || problem "unit not active: $_u"
     done
     if timer_active; then problem "rollback timer already armed: $TIMER"; fi
+    if [ "$ON_BOOT" != off ] && [ "$SUP" != systemd ]; then
+        problem 'ON_BOOT needs systemd: set ON_BOOT=off on this host (no rollback after a reboot)'
+    fi
+    if [ "$ON_EXPIRY" = verify ] && [ -z "$(probes)" ]; then
+        problem 'ON_EXPIRY=verify needs probes(): verify would accept on file hashes alone'
+    fi
     if [ "$SCOPE" = user ] && [ "$SUP" = systemd ] &&
         [ "$(loginctl show-user "$ME" -p Linger --value 2>/dev/null)" != yes ]; then
         problem "user scope needs lingering (loginctl enable-linger $ME): without it the rollback timer stops with the last session"
@@ -419,8 +486,7 @@ verify() {
     FILES_JSON=
     each_file ver_file || return
     wait_units || return
-    invariants >"$ROOT/invariants.after"
-    _diff=$(changed "$ROOT/invariants.before" "$ROOT/invariants.after")
+    _diff=$(invariant_changes)
     [ -z "$_diff" ] || { err "invariants changed: $_diff"; return; }
     _what=$(check_target) || { err "${_what:-check_target failed}"; return; }
     save verified.json "{\"at\": $(js "$(now)"), \"transaction\": $(js "$ROOT"), \"target\": $(js "$_what"), \"files\": {$FILES_JSON}, \"invariants_unchanged\": true}" || return
@@ -477,11 +543,22 @@ apply() {
         _dirs=${_dirs:+$_dirs, }$(js "$_dir")
     done <"$ROOT/previous/created_dirs"
     invariants >"$ROOT/invariants.before"
-    save before.json "{\"at\": $(js "$(now)"), \"previous\": {$PREV_JSON}, \"created_dirs\": [$_dirs]}" || return
+    boot_id >"$ROOT/boot_id"
+    save before.json "{\"at\": $(js "$(now)"), \"previous\": {$PREV_JSON}, \"created_dirs\": [$_dirs], \"boot_id\": $(js "$(cat "$ROOT/boot_id")")}" || return
     # The dead-man's switch goes in before the first write.
     if ! arm "$ROLLBACK_AFTER" 0; then
         _e=$ERR
-        rm -rf "$ROOT/previous" "$ROOT/before.json" "$ROOT/invariants.before"
+        rm -rf "$ROOT/previous" "$ROOT/before.json" "$ROOT/invariants.before" "$ROOT/boot_id"
+        err "$_e"
+        return
+    fi
+    # And its boot-time half, which a reboot does not clear.
+    if [ "$ON_BOOT" != off ] && ! boot_install; then
+        _e=$ERR
+        disarm
+        boot_remove
+        rm -rf "$ROOT/previous" "$ROOT/before.json" "$ROOT/invariants.before" "$ROOT/boot_id" \
+            "$ROOT/timer.id" "$ROOT/timer.json"
         err "$_e"
         return
     fi
@@ -516,12 +593,13 @@ extend() {
     echo "PASS extended: automatic rollback at $TIMER_AT unless accepted ($TIMER_ID)"
 }
 
-accept() {
+accept() { # [by: user (default) or expiry]
     [ ! -e "$ROOT/ROLLED_BACK.json" ] || { err 'already rolled back: stage a new transaction'; return; }
     verify || return
     # The marker goes first: a timer firing between these steps then refuses.
-    save ACCEPTED.json "{\"at\": $(js "$(now)"), \"transaction\": $(js "$ROOT")}" || return
+    save ACCEPTED.json "{\"at\": $(js "$(now)"), \"transaction\": $(js "$ROOT"), \"by\": $(js "${1:-user}")}" || return
     disarm || return
+    boot_remove || return
     echo 'PASS accepted; timed rollback cancelled'
 }
 
@@ -557,6 +635,7 @@ rollback() {
         { err 'accepted transaction: delete ACCEPTED.json only after deciding to roll back an accepted change'; return; }
     if [ -e "$ROOT/ROLLED_BACK.json" ]; then
         disarm || return
+        boot_remove || return
         echo 'PASS already rolled back'
         return 0
     fi
@@ -571,12 +650,58 @@ rollback() {
     done
     _out=$(rollback_reload 2>&1) || { err "reload failed: $_out"; return; }
     wait_units || return
-    invariants >"$ROOT/invariants.after"
-    _diff=$(changed "$ROOT/invariants.before" "$ROOT/invariants.after")
+    _diff=$(invariant_changes)
     _list=$(printf '%s' "$_diff" | sed 's/[^,][^,]*/"&"/g; s/" */"/g')
     save ROLLED_BACK.json "{\"at\": $(js "$(now)"), \"files_restored\": true, \"invariants_differ\": [$_list]}" || return
+    boot_remove || return
     [ -z "$_diff" ] || { err "files restored, but invariants differ from before: $_diff"; return; }
     echo 'PASS rolled back; original files restored, invariants match'
+}
+
+settled() { # prints the marker that ended the transaction
+    for _m in ACCEPTED.json ROLLED_BACK.json; do
+        [ ! -e "$ROOT/$_m" ] || { echo "$_m"; return 0; }
+    done
+    return 1
+}
+
+expire() {
+    if _s=$(settled); then
+        boot_remove || return
+        echo "PASS expired: nothing to do, $_s exists"
+        return 0
+    fi
+    [ "$ON_EXPIRY" = verify ] || { rollback; return; }
+    accept expiry && return 0
+    _e=$ERR
+    echo "FAIL expire: verify failed: $_e; rolling back now" >&2
+    rollback || return
+    err "verify failed at expiry, rolled back: $_e"
+}
+
+boot() {
+    [ "$ON_BOOT" != off ] || { err 'ON_BOOT is off: no boot handling for this transaction'; return; }
+    [ -f "$ROOT/before.json" ] || { err 'before.json missing: this transaction was never applied'; return; }
+    if _s=$(settled); then
+        boot_remove || return
+        echo "PASS boot: nothing pending, $_s exists; boot hook removed"
+        return 0
+    fi
+    _last=$(cat "$ROOT/boot_id.rearmed" 2>/dev/null || cat "$ROOT/boot_id" 2>/dev/null)
+    if [ "$_last" = "$(boot_id)" ]; then
+        echo 'PASS boot: no reboot since the window was armed'
+        return 0
+    fi
+    if [ "$ON_BOOT" = rearm ] && [ ! -e "$ROOT/boot.json" ]; then
+        boot_id >"$ROOT/boot_id.rearmed"
+        save boot.json "{\"at\": $(js "$(now)"), \"boot_id\": $(js "$(boot_id)")}" || return
+        timer_rec
+        arm "$ROLLBACK_AFTER" $((TIMER_GEN + 1)) || return
+        timer_rec
+        echo "PASS boot: re-armed after reboot; automatic rollback at $TIMER_AT unless accepted ($TIMER_ID)"
+        return 0
+    fi
+    rollback
 }
 
 status() {
@@ -587,7 +712,10 @@ status() {
     _active=false _at=null
     timer_rec
     if timer_active "$TIMER_ID"; then _active=true _at=$(js "$TIMER_AT"); fi
-    echo "PASS status: {\"transaction\": $(js "$ROOT"), \"markers\": [$_markers], \"timer_active\": $_active, \"rollback_at\": $_at}"
+    _hook=false
+    boot_paths
+    if [ -L "$BOOT_LINK" ]; then _hook=true; fi
+    echo "PASS status: {\"transaction\": $(js "$ROOT"), \"markers\": [$_markers], \"timer_active\": $_active, \"rollback_at\": $_at, \"boot_hook\": $_hook}"
 }
 
 guard() {
@@ -603,6 +731,8 @@ guard() {
         user) [ "$(id -u)" != 0 ] || { err "user scope runs as the files' owner, not root"; return; } ;;
         *) err 'SCOPE must be system or user'; return ;;
     esac
+    case $ON_EXPIRY in rollback | verify) ;; *) err 'ON_EXPIRY must be rollback or verify'; return ;; esac
+    case $ON_BOOT in rollback | rearm | off) ;; *) err 'ON_BOOT must be rollback, rearm or off'; return ;; esac
     [ "$MODE" != --check ] || return 0
     [ "$SCOPE" != system ] || [ "$REQUIRE_ROOT" != 1 ] || [ "$(id -u)" = 0 ] || { err 'run as root'; return; }
     case $ROOT/ in
@@ -616,7 +746,7 @@ guard() {
 }
 
 case $MODE:$# in
-    --check:1 | --apply:1 | --verify:1 | --accept:1 | --rollback:1 | --status:1 | --extend:[12]) ;;
+    --check:1 | --apply:1 | --verify:1 | --accept:1 | --rollback:1 | --status:1 | --expire:1 | --boot:1 | --extend:[12]) ;;
     *)
         sed -n '2,/^set -u/p' "$0" | sed '$d; s/^# \{0,1\}//' >&2
         exit 2

@@ -11,17 +11,18 @@ script. Both variants write the same JSON markers (the keys below):
 |---|---|---|
 | `deploy.py` or `deploy.sh`, staged files | `run.sh` | the reviewed change |
 | `previous/` | `--apply` | originals, `NN-<basename>`, modes preserved |
-| `before.json` | `--apply` | `previous` (hash/mode/owner/group/copy, or null), `created_dirs`; its presence makes the transaction used |
+| `before.json` | `--apply` | `previous` (hash/mode/owner/group/copy, or null), `created_dirs`, `boot_id`; its presence makes the transaction used |
 | `timer.json` | `--apply`, `--extend` | armed timer (unit, or PID without systemd), `generation`, `seconds`, `armed_at`, `rollback_at` |
 | `verified.json` | `--apply`, `--verify`, `--accept` | last passing verification |
-| `ACCEPTED.json` | `--accept` | blocks `--rollback` |
-| `ROLLED_BACK.json` | `--rollback` | restore done; `invariants_differ` lists what did not come back |
+| `boot.json` | `--boot` | the boot that re-armed the window (`ON_BOOT='rearm'`) |
+| `ACCEPTED.json` | `--accept`, `--expire` | `by`: `user` or `expiry`; blocks `--rollback` |
+| `ROLLED_BACK.json` | `--rollback`, `--expire`, `--boot` | restore done; `invariants_differ` lists what did not come back |
 
 `deploy.py` keeps the invariants inside `before.json`. `deploy.sh` keeps its
 machine state in text files instead: `previous/index`,
 `previous/created_dirs`, `invariants.before`/`invariants.after` (one
-`key value` line each), `timer.id` (`id generation rollback_at`), and, with
-`SUPERVISOR=none`, `rollback.log`.
+`key value` line each), `timer.id` (`id generation rollback_at`), `boot_id`
+and `boot_id.rearmed`, and, with `SUPERVISOR=none`, `rollback.log`.
 
 With `STAGE_OUT` set, each JSON file is copied there, owned by the staging
 directory's owner, mode 0600. Evidence holds hashes, modes and probe results:
@@ -30,7 +31,7 @@ keep secret values out of `probes()` and `check_target()`.
 With systemd, the timer is the transient unit `<name>-<stamp>-rollback.timer`,
 made by `systemd-run --on-active=<ROLLBACK_AFTER>s` with `AccuracySec=1s`
 (systemd's default lets a timer fire up to a minute late). When it fires it runs
-`--rollback`, and its output goes to
+`--expire`, and its output goes to
 `journalctl -u <name>-<stamp>-rollback.service`.
 
 `--extend [SECONDS]` re-arms the rollback SECONDS (default `ROLLBACK_AFTER`)
@@ -43,9 +44,60 @@ still holds.
 
 Every mode except `--check`
 and `--status` takes an exclusive lock on the transaction directory (`flock`;
-`deploy.sh` falls back to a `.lock` directory holding the PID). So a rollback
-fired by the timer while `--accept` is running waits for it, then finds
-`ACCEPTED.json` and refuses.
+`deploy.sh` falls back to a `.lock` directory holding the PID). So a timer
+that fires while `--accept` is running waits for it, then finds
+`ACCEPTED.json` and does nothing.
+
+## Expiry policy
+
+`--expire` is what the timer runs. With `ON_EXPIRY = 'rollback'` (the
+default) it rolls back. With `'verify'` it runs `--accept` instead, which
+verifies first: `ACCEPTED.json` gets `"by": "expiry"` when everything passes;
+any failure rolls back and is reported on the final `FAIL` line.
+
+Use `'verify'` only when the user asks for it and the change cannot cut remote
+access: a self-check on the host does not notice a firewall rule, route or
+`sshd` setting that locks out everyone else, and would accept it. It suits
+long soaks of changes the host can judge by itself (a service setting, a cron
+job, a monitoring rule). Preflight refuses it without `probes()`, because the
+file hashes alone prove nothing about behaviour. `--extend` usually covers the
+same need with less risk.
+
+## Reboots
+
+A reboot ends the timer. Without a boot hook, a pending change stays live
+after the reboot, unaccepted and unprotected; a change that crashes the host
+would come back with it. With `ON_BOOT` other than `'off'`, `--apply` installs
+a boot hook before the first write: the oneshot unit
+`<name>-<stamp>-boot.service` in `/etc/systemd/system` (user scope:
+`~/.config/systemd/user`), enabled by a symlink in `multi-user.target.wants/`
+(`default.target.wants/`). It is written as files only, without
+`daemon-reload`, because only the next boot has to load it. `--accept` and
+`--rollback` remove it; a leftover one finds the transaction settled at boot
+and removes itself.
+
+At boot the unit runs `--boot`:
+
+- `ON_BOOT = 'rollback'` (the default) rolls the pending change back.
+- `ON_BOOT = 'rearm'` arms a fresh `ROLLBACK_AFTER` window the first time,
+  for a change that needs a reboot before it can be read back (kernel command
+  line, `fstab`, boot-time network). Read back, then accept. Any later boot
+  with the change still pending rolls back, so a crash loop cannot keep it.
+- With no reboot since the window was armed (same `/proc` boot id), `--boot`
+  does nothing.
+
+Unit start times (`PROTECTED_UNITS`) are compared only within one boot; after
+a reboot every unit has restarted, so verify and rollback skip them and still
+compare files, paths and probes.
+
+The hook runs only once the host boots far enough to reach
+`multi-user.target`. A change that stops the boot before that (`fstab`,
+initramfs, the kernel command line on a host that fails to come up) still
+needs a console. Make such a change non-persistent first where the system
+allows (runtime-only `nft` or `ip` commands, persisted in a second
+transaction once proven). The hook needs systemd: `deploy.sh` with
+`SUPERVISOR=none` (OpenWrt, OpenRC) requires `ON_BOOT=off`, and those hosts
+keep a pending change after a reboot.
 
 ## Validators
 
@@ -123,19 +175,19 @@ when one exists.
 ## Hosts without systemd or Python
 
 Use `deploy.sh`. Besides shell builtins it runs `basename cat chmod chown cp
-cut date dirname grep head id mkdir mktemp mv pidof rm rmdir sed sha256sum
-sleep sort stat tr uname` (`flock` when present), all BusyBox applets. Builds
+cut date dirname grep head id ln mkdir mktemp mv pidof rm rmdir sed
+sha256sum sleep sort stat tr uname` (`flock` when present), all BusyBox applets. Builds
 trim applets (OpenWrt; Ubuntu's 1.37 has no `nohup`), so check before staging:
 
 ```sh
-for a in basename cat chmod chown cp cut date dirname grep head id mkdir mktemp mv pidof rm rmdir sed sha256sum sleep sort stat tr uname; do command -v "$a" >/dev/null || echo "missing $a"; done
+for a in basename cat chmod chown cp cut date dirname grep head id ln mkdir mktemp mv pidof rm rmdir sed sha256sum sleep sort stat tr uname; do command -v "$a" >/dev/null || echo "missing $a"; done
 ```
 
 It is tested under dash and under BusyBox `sh` with exactly these applets on
 `PATH`, not on a real OpenWrt image.
 
 With `SUPERVISOR=none` (or `auto` on a host without `/run/systemd/system`),
-the timer is `sh -c 'trap "" HUP; sleep N; exec sh deploy.sh --rollback'` in
+the timer is `sh -c 'trap "" HUP; sleep N; exec sh deploy.sh --expire'` in
 the background, with its PID in `timer.id` and its output in `rollback.log`.
 Disarming kills that PID after checking that `/proc/<pid>/cmdline` still names
 the timer. The default `unit_active` and `unit_start`
@@ -148,12 +200,8 @@ OpenWrt has no `sudo` and often no `bash`: run `run.sh` and the modes as
 file itself, and reload with the service's init script
 (`/etc/init.d/network reload`).
 
-Neither timer survives a reboot: a transient systemd timer is gone after one,
-like the background `sleep`. A change that can hang the host, so that only a
-power cycle recovers it, keeps its change after that power cycle. Make it
-non-persistent first where the system allows (runtime-only `nft` or `ip`
-commands, persisted in a second transaction once proven), or keep a console at
-hand.
+Without systemd there is no boot hook (`ON_BOOT=off`, see
+[Reboots](#reboots)): a pending change survives a reboot there.
 
 ## Several transactions at once
 
@@ -187,6 +235,9 @@ back first, newest first.
 - **Rollback fails partway** (a reload command fails): the timer is already
   disarmed. Finish from `previous/` by hand, using `before.json` for modes and
   owners.
-- **`systemd-run` refuses** (the unit name already exists): the apply aborts
-  before any write and the transaction stays unused. Inspect the leftover
-  unit, then choose a new stamp.
+- **`systemd-run` refuses** (the unit name already exists), or the boot hook
+  cannot be written: the apply aborts before any write and the transaction
+  stays unused. Inspect the leftover unit, then choose a new stamp.
+- **Rollback at boot refused**: the hook stays, and every boot logs the same
+  `FAIL` in `journalctl -u <name>-<stamp>-boot.service` until the files are
+  resolved by hand and the hook is removed (`--status` reports `boot_hook`).

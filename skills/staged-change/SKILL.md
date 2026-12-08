@@ -34,7 +34,12 @@ owns and their `systemctl --user` units, no root).
    (POSIX `sh`; OpenWrt, BusyBox, Alpine; `SUPERVISOR=none` without systemd).
    Both have the same modes, markers and output lines. Fill in only the block
    between `>>> change config` and `<<< change config`: `SCOPE` and
-   `BACKUP_BASE` (a literal `<base>`) first.
+   `BACKUP_BASE` (a literal `<base>`) first. Keep `ON_BOOT = 'rollback'` (a
+   reboot while pending rolls back); take `'rearm'` when the change needs a
+   reboot before it can be read back, and `'off'` only where there is no
+   systemd. Keep `ON_EXPIRY = 'rollback'` unless the user asks for
+   accept-on-expiry and the change cannot cut remote access (see
+   [REFERENCE.md](REFERENCE.md#expiry-policy)).
    `FILES` holds each file's mode/owner and the `base`: a sha256 prefix of
    the live file you diffed against. That prefix is the **drift** guard.
    Give every file that has a syntax checker a `validate` command with `%s`
@@ -72,8 +77,10 @@ User scope drops `sudo`: `! ssh -t <host> 'sh ~/<name>-stage/run.sh'`, and the
 same for the later modes.
 
 Say which `PASS` line to expect, and that the change rolls back by itself after
-`ROLLBACK_AFTER` (default 600 s) unless accepted. Say also that if the user
-loses access, they get it back by waiting that long. The timer stays even for a
+`ROLLBACK_AFTER` (default 600 s) unless accepted, and on a reboot while
+pending (unless `ON_BOOT` says otherwise). Say also that if the user loses
+access, they get it back by waiting that long. With `ON_EXPIRY = 'verify'`,
+say instead that expiry accepts the change if it still verifies. The timer stays even for a
 one-line change. Size the window to the read-back, not to the change. The
 `Applied` line and `out/timer.json` give the rollback time.
 
@@ -109,8 +116,8 @@ the host, or the failure is reported together with the rollback state.
 `out/ACCEPTED.json` exists, the timer is gone (`systemctl is-active <timer>`,
 with `--user` in user scope, reports `inactive` for the timer named in
 `out/timer.json`; with
-`SUPERVISOR=none`, `--status` as root reports `"timer_active": false`), and
-the live files still
+`SUPERVISOR=none`, `--status` as root reports `"timer_active": false`), the
+boot hook is gone (`"boot_hook": false`), and the live files still
 match. A change that only proves itself after a reboot or a
 natural renewal (DHCP lease, RA, PPP reconnect, certificate renewal) is
 accepted with that test listed as open.
@@ -126,7 +133,8 @@ removes the staging directory.
 Done when the project's records match the accepted live state, and the report
 lists what remains untested.
 
-[REFERENCE.md](REFERENCE.md) covers validators, `--extend`, user scope,
+[REFERENCE.md](REFERENCE.md) covers validators, `--extend`, the expiry
+policy, reboots, user scope,
 changes the template lacks, hosts without systemd or Python, changes that can
 cut the SSH session, several transactions at once, rolling back an accepted
 change, and the failure modes.

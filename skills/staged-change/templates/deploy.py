@@ -18,6 +18,8 @@ POSIX sh variant with the same modes, files and output lines.
   --accept    verify, mark accepted, cancel the timed rollback
   --rollback  restore the originals; refused once accepted
   --status    read-only: markers, timer state and rollback time
+  --expire    run by the timer: ON_EXPIRY decides between rollback and accept
+  --boot      run at boot while the change is pending: ON_BOOT decides
 
 Every mode ends on one PASS or FAIL line; FAIL exits 1.
 """
@@ -46,6 +48,17 @@ SCOPE = 'system'
 BACKUP_BASE = Path('/root/.backups')
 REQUIRE_ROOT = True        # system scope; user scope refuses root
 ROLLBACK_AFTER = 600       # seconds until the automatic rollback
+# When the timer fires unaccepted: 'rollback', or 'verify' (accept if --verify
+# passes, roll back if not). 'verify' needs probes(); it cannot see a change
+# that cuts remote access while the host still looks healthy to itself, so it
+# is only for changes that cannot cut that access.
+ON_EXPIRY = 'rollback'
+# A reboot ends the timer. While the change is pending, a boot hook then
+# rolls it back ('rollback'), or re-arms a full window once and rolls back on
+# any later boot ('rearm': for a change read back after an intended reboot).
+# 'off' installs no hook.
+ON_BOOT = 'rollback'
+BOOT_UNIT_DIR = None       # None: /etc/systemd/system, or ~/.config/systemd/user
 # Evidence copies (before/verified/ACCEPTED/ROLLED_BACK.json) for read-back
 # without root, owned by the staging directory's owner. None disables them.
 STAGE_OUT = None           # e.g. Path('/home/<user>/<name>-stage/out')
@@ -90,6 +103,8 @@ ROOT = Path(__file__).resolve().parent
 SCRIPT = Path(__file__).resolve().name
 TIMER = ROOT.name + '-rollback'
 MANAGER = ['--user'] if SCOPE == 'user' else []  # for systemctl and systemd-run
+BOOT_UNIT = ROOT.name + '-boot.service'
+BOOT_TARGET = 'default.target' if SCOPE == 'user' else 'multi-user.target'
 
 
 class Fail(Exception):
@@ -206,6 +221,21 @@ def invariants():
     })
 
 
+def boot_id():
+    try:
+        return Path('/proc/sys/kernel/random/boot_id').read_text().strip()
+    except OSError:
+        return ''
+
+
+def invariant_changes(before):
+    """Changed invariant keys. Unit start times only compare within one boot."""
+    old, new = before['invariants'], invariants()
+    if before.get('boot_id') != boot_id():
+        old, new = dict(old, unit_starts={}), dict(new, unit_starts={})
+    return changed(old, new)
+
+
 def changed(before, after):
     """Second-level keys whose values differ, e.g. 'probes.dns'."""
     keys = []
@@ -244,11 +274,42 @@ def arm(seconds, generation):
     unit = TIMER if generation == 0 else f'{TIMER}-{generation}'
     # AccuracySec: systemd may otherwise fire up to a minute after rollback_at.
     run('systemd-run', *MANAGER, '--unit=' + unit, f'--on-active={seconds}s',
-        '--timer-property=AccuracySec=1s', sys.executable, str(ROOT / SCRIPT), '--rollback')
+        '--timer-property=AccuracySec=1s', sys.executable, str(ROOT / SCRIPT), '--expire')
     state = {'timer': unit, 'generation': generation, 'seconds': seconds,
              'armed_at': now(), 'rollback_at': now(seconds)}
     save('timer.json', state)
     return state
+
+
+def boot_paths():
+    units = Path(BOOT_UNIT_DIR) if BOOT_UNIT_DIR else (
+        Path.home() / '.config/systemd/user' if SCOPE == 'user' else Path('/etc/systemd/system'))
+    return units / BOOT_UNIT, units / (BOOT_TARGET + '.wants') / BOOT_UNIT
+
+
+def boot_install():
+    """Enable a oneshot unit that runs --boot at the next boot. Written as
+    files only: the running manager need not load it, so no daemon-reload."""
+    unit, link = boot_paths()
+    script = str(ROOT / SCRIPT).replace('%', '%%')
+    unit.parent.mkdir(parents=True, exist_ok=True)
+    _write_atomic(unit, (
+        '[Unit]\n'
+        f'Description=staged-change boot check for {ROOT.name}\n'
+        f'ConditionPathExists={script}\n'
+        f'After={BOOT_TARGET}\n\n'
+        '[Service]\n'
+        'Type=oneshot\n'
+        f'ExecStart="{sys.executable}" "{script}" --boot\n').encode(), 0o644)
+    link.parent.mkdir(exist_ok=True)
+    if not link.is_symlink():
+        link.symlink_to(unit)
+
+
+def boot_remove():
+    for path in reversed(boot_paths()):
+        if os.path.lexists(path):
+            os.unlink(path)
 
 
 def disarm(unit=None):
@@ -322,6 +383,9 @@ def preflight():
             problems.append('unit not active: ' + unit)
     if SCOPE == 'user':
         problems += user_scope_problems()
+    if ON_EXPIRY == 'verify' and not probes():
+        problems.append('ON_EXPIRY=verify needs probes(): verify would accept on file '
+                        'hashes alone')
     if timer_active():
         problems.append('rollback timer already armed: ' + TIMER)
     return problems
@@ -344,7 +408,7 @@ def verify():
         if not Path(live).is_file() or stat_of(live) != want:
             raise Fail('live file does not match staged content/mode/owner: ' + live)
     wait_active(UNITS)
-    diff = changed(before['invariants'], invariants())
+    diff = invariant_changes(before)
     if diff:
         raise Fail('invariants changed: ' + ', '.join(diff))
     what = check_target()
@@ -372,12 +436,22 @@ def apply():
             previous[live] = None
     created = sorted({str(d) for live in FILES for d in missing_parents(Path(live))}, key=len)
     save('before.json', {'at': now(), 'previous': previous, 'created_dirs': created,
-                         'invariants': invariants()})
+                         'invariants': invariants(), 'boot_id': boot_id()})
     try:  # the dead-man's switch goes in before the first write
         timer = arm(ROLLBACK_AFTER, 0)
     except BaseException:
         shutil.rmtree(previous_dir)
         (ROOT / 'before.json').unlink()
+        raise
+    try:  # and its boot-time half, which a reboot does not clear
+        if ON_BOOT != 'off':
+            boot_install()
+    except BaseException:
+        disarm()
+        boot_remove()
+        shutil.rmtree(previous_dir)
+        for name in ('before.json', 'timer.json'):
+            (ROOT / name).unlink()
         raise
     try:
         for directory in created:
@@ -420,13 +494,14 @@ def extend(seconds=None):
           f"({new['timer']}.timer)")
 
 
-def accept():
+def accept(by='user'):
     if (ROOT / 'ROLLED_BACK.json').exists():
         raise Fail('already rolled back: stage a new transaction')
     verify()
     # The marker goes first: a timer firing between these steps then refuses.
-    save('ACCEPTED.json', {'at': now(), 'transaction': str(ROOT)})
+    save('ACCEPTED.json', {'at': now(), 'transaction': str(ROOT), 'by': by})
     disarm()
+    boot_remove()
     print('PASS accepted; timed rollback cancelled')
 
 
@@ -436,6 +511,7 @@ def rollback():
                    'to roll back an accepted change')
     if (ROOT / 'ROLLED_BACK.json').exists():
         disarm()
+        boot_remove()
         print('PASS already rolled back')
         return
     before = load('before.json')
@@ -464,11 +540,55 @@ def rollback():
     for command in RELOAD if ROLLBACK_RELOAD is None else ROLLBACK_RELOAD:
         run(*command)
     wait_active(UNITS)
-    diff = changed(before['invariants'], invariants())
+    diff = invariant_changes(before)
     save('ROLLED_BACK.json', {'at': now(), 'files_restored': True, 'invariants_differ': diff})
+    boot_remove()
     if diff:
         raise Fail('files restored, but invariants differ from before: ' + ', '.join(diff))
     print('PASS rolled back; original files restored, invariants match')
+
+
+def settled():
+    """The marker that ended the transaction, or None while it is pending."""
+    return next((m for m in ('ACCEPTED.json', 'ROLLED_BACK.json') if (ROOT / m).exists()), None)
+
+
+def expire():
+    if settled():
+        boot_remove()
+        print(f'PASS expired: nothing to do, {settled()} exists')
+        return
+    if ON_EXPIRY != 'verify':
+        rollback()
+        return
+    try:
+        accept(by='expiry')
+    except Fail as exc:
+        print(f'FAIL expire: verify failed: {exc}; rolling back now', file=sys.stderr)
+        rollback()
+        raise Fail(f'verify failed at expiry, rolled back: {exc}') from exc
+
+
+def boot():
+    if ON_BOOT == 'off':
+        raise Fail('ON_BOOT is off: no boot handling for this transaction')
+    before = load('before.json')
+    if settled():
+        boot_remove()
+        print(f'PASS boot: nothing pending, {settled()} exists; boot hook removed')
+        return
+    rearmed = (ROOT / 'boot.json').exists()
+    last = load('boot.json')['boot_id'] if rearmed else before.get('boot_id')
+    if last == boot_id():
+        print('PASS boot: no reboot since the window was armed')
+        return
+    if ON_BOOT == 'rearm' and not rearmed:
+        save('boot.json', {'at': now(), 'boot_id': boot_id()})
+        timer = arm(ROLLBACK_AFTER, timer_state()['generation'] + 1)
+        print(f"PASS boot: re-armed after reboot; automatic rollback at {timer['rollback_at']} "
+              f"unless accepted ({timer['timer']}.timer)")
+        return
+    rollback()
 
 
 def status():
@@ -477,12 +597,14 @@ def status():
     timer = timer_state()
     active = timer_active(timer['timer'])
     state = {'transaction': str(ROOT), 'markers': markers, 'timer_active': active,
-             'rollback_at': timer.get('rollback_at') if active else None}
+             'rollback_at': timer.get('rollback_at') if active else None,
+             'boot_hook': os.path.lexists(boot_paths()[1])}
     print('PASS status: ' + json.dumps(state))
 
 
 MODES = {'--check': check, '--apply': apply, '--verify': verify, '--extend': extend,
-         '--accept': accept, '--rollback': rollback, '--status': status}
+         '--accept': accept, '--rollback': rollback, '--status': status, '--expire': expire,
+         '--boot': boot}
 
 
 def guard(mode):
@@ -490,6 +612,10 @@ def guard(mode):
         raise Fail(f'wrong host: {os.uname().nodename}, expected {HOST}')
     if SCOPE not in ('system', 'user'):
         raise Fail('SCOPE must be system or user')
+    if ON_EXPIRY not in ('rollback', 'verify'):
+        raise Fail('ON_EXPIRY must be rollback or verify')
+    if ON_BOOT not in ('rollback', 'rearm', 'off'):
+        raise Fail('ON_BOOT must be rollback, rearm or off')
     if SCOPE == 'user' and os.geteuid() == 0:
         raise Fail("user scope runs as the files' owner, not root")
     if mode == '--check':

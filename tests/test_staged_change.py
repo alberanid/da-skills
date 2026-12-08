@@ -33,7 +33,7 @@ BUSYBOX = shutil.which('busybox')
 # Every external command deploy.sh runs; REFERENCE.md lists the same set. The
 # BusyBox variant gets these applets and nothing else, so a new dependency on a
 # trimmed build (OpenWrt, Ubuntu's busybox without nohup) fails here first.
-APPLETS = ('basename cat chmod chown cp cut date dirname grep head id mkdir mktemp mv pidof '
+APPLETS = ('basename cat chmod chown cp cut date dirname grep head id ln mkdir mktemp mv pidof '
            'rm rmdir sed sh sha256sum sleep sort stat tr uname').split()
 
 STUB_SYSTEMCTL = r'''#!/bin/sh
@@ -120,6 +120,9 @@ class PythonVariant(Variant):
             f"BACKUP_BASE = Path({cfg['backup_base']!r})",
             f"REQUIRE_ROOT = {cfg['require_root']!r}",
             f"ROLLBACK_AFTER = {cfg['rollback_after']!r}",
+            f"ON_EXPIRY = {cfg['on_expiry']!r}",
+            f"ON_BOOT = {cfg['on_boot']!r}",
+            f"BOOT_UNIT_DIR = {cfg['boot_unit_dir']!r}",
             f"STAGE_OUT = {cfg['stage_out']!r}",
             f"FILES = {files!r}",
             f"RELOAD = {cfg['reload']!r}",
@@ -162,6 +165,9 @@ class ShVariant(Variant):
             f"BACKUP_BASE={q(cfg['backup_base'])}",
             f"REQUIRE_ROOT={1 if cfg['require_root'] else 0}",
             f"ROLLBACK_AFTER={cfg['rollback_after']}",
+            f"ON_EXPIRY={q(cfg['on_expiry'])}",
+            f"ON_BOOT={q(cfg['on_boot'])}",
+            f"BOOT_UNIT_DIR={q(cfg['boot_unit_dir'])}",
             f"SUPERVISOR={cfg.get('supervisor', 'systemd')}",
             f"STAGE_OUT={q(cfg['stage_out'] or '')}",
             f"FILES={q(chr(10) + lines + chr(10))}",
@@ -228,7 +234,8 @@ class Shared:
             self.cfg = {
                 'host': HOST, 'scope': 'system', 'owner': OWNER,
                 'backup_base': str(self.backups), 'require_root': False,
-                'rollback_after': 600, 'stage_out': None,
+                'rollback_after': 600, 'stage_out': None, 'on_expiry': 'rollback',
+                'on_boot': 'rollback', 'boot_unit_dir': str(base / 'units'),
                 'files': [(str(self.live), 'app.conf', 0o644, self.sha(self.live)[:16]),
                           (str(self.dropin), 'unit.conf', 0o644, '')],
                 'reload': [['systemctl', 'daemon-reload'], ['systemctl', 'restart', 'app']],
@@ -319,7 +326,7 @@ class Shared:
             arm = [c for c in self.calls() if c.startswith('systemd-run ')]
             self.assertEqual(len(arm), 1)
             self.assertIn('--on-active=600s --timer-property=AccuracySec=1s ', arm[0])
-            self.assertTrue(arm[0].endswith(' --rollback'))
+            self.assertTrue(arm[0].endswith(' --expire'))
 
         def test_drift_refuses_before_any_change(self):
             self.live.write_bytes(b'edited by hand\n')
@@ -428,6 +435,7 @@ class Shared:
             self.assertTrue(out.endswith('PASS accepted; timed rollback cancelled\n'))
             self.assertFalse(self.armed())
             self.assertEqual(self.marker('ACCEPTED.json')['transaction'], str(self.root))
+            self.assertEqual(self.marker('ACCEPTED.json')['by'], 'user')
             self.fails('--rollback', 'accepted transaction')
             self.assertEqual(self.live.read_bytes(), b'new\n')
 
@@ -532,7 +540,8 @@ class Shared:
             state = self.status()
             rollback_at = datetime.fromisoformat(state.pop('rollback_at'))
             self.assertEqual(state, {'transaction': str(self.root), 'timer_active': True,
-                                     'markers': ['before.json', 'verified.json']})
+                                     'markers': ['before.json', 'verified.json'],
+                                     'boot_hook': True})
             self.assertAlmostEqual(rollback_at.timestamp(), time.time() + 600, delta=30)
             self.ok('--accept')
             self.assertEqual(self.status()['rollback_at'], None)
@@ -571,6 +580,161 @@ class Shared:
                 code, _, err = self.run_mode(*args)
                 self.assertEqual(code, 2, args)
                 self.assertIn('--extend [SECONDS]', err)
+
+        # --- expiry --------------------------------------------------------------
+
+        def with_probe(self, value='10.0.0.1'):
+            probe = Path(self.tmp.name) / 'answer'
+            probe.write_text(value + '\n')
+            self.cfg['probe_file'] = str(probe)
+            return probe
+
+        def test_expiry_rolls_back_by_default(self):
+            self.ok('--apply')
+            self.assertIn('PASS rolled back', self.ok('--expire'))
+            self.assertEqual(self.live.read_bytes(), b'old\n')
+
+        def test_expiry_verify_accepts_a_healthy_change(self):
+            self.with_probe()
+            self.cfg['on_expiry'] = 'verify'
+            self.ok('--apply')
+            out = self.ok('--expire')
+            self.assertTrue(out.endswith('PASS accepted; timed rollback cancelled\n'))
+            self.assertEqual(self.marker('ACCEPTED.json')['by'], 'expiry')
+            self.assertEqual(self.armed(), [])
+            self.assertFalse(self.status()['boot_hook'])
+            self.assertEqual(self.live.read_bytes(), b'new\n')
+
+        def test_expiry_verify_rolls_back_an_unhealthy_change(self):
+            probe = self.with_probe()
+            self.cfg['on_expiry'] = 'verify'
+            self.ok('--apply')
+            probe.write_text('10.0.0.2\n')
+            # The probe reads state outside the change, so it stays changed after
+            # the rollback, and the rollback's own FAIL line says so.
+            out = self.fails('--expire', 'files restored, but invariants differ from before: '
+                                         'probes.answer')
+            self.assertIn('FAIL expire: verify failed: invariants changed: probes.answer; '
+                          'rolling back now', out)
+            self.assertEqual(self.live.read_bytes(), b'old\n')
+            self.assertFalse((self.root / 'ACCEPTED.json').exists())
+
+        def test_expiry_verify_reports_a_failed_target_after_rolling_back(self):
+            self.with_probe()
+            self.cfg['on_expiry'] = 'verify'
+            self.ok('--apply')
+            self.cfg['target_fails'] = True
+            self.stage()  # same transaction, now with a check_target that fails
+            self.fails('--expire', 'verify failed at expiry, rolled back: service answers 503')
+            self.assertEqual(self.live.read_bytes(), b'old\n')
+            self.assertEqual(self.marker('ROLLED_BACK.json')['invariants_differ'], [])
+
+        def test_expiry_verify_needs_probes(self):
+            self.cfg['on_expiry'] = 'verify'
+            self.fails('--check', 'ON_EXPIRY=verify needs probes()')
+
+        def test_expiry_after_accept_does_nothing(self):
+            self.ok('--apply')
+            self.ok('--accept')
+            self.assertIn('PASS expired: nothing to do, ACCEPTED.json exists', self.ok('--expire'))
+            self.assertEqual(self.live.read_bytes(), b'new\n')
+
+        def test_bad_policy_values(self):
+            self.cfg['on_expiry'] = 'accept'
+            self.fails('--status', 'ON_EXPIRY must be rollback or verify')
+            self.stage()
+            self.cfg.update(on_expiry='rollback', on_boot='later')
+            self.stage()
+            self.fails('--status', 'ON_BOOT must be rollback, rearm or off')
+
+        # --- reboot --------------------------------------------------------------
+
+        def boot_files(self):
+            units = Path(self.cfg['boot_unit_dir'])
+            name = self.root.name + '-boot.service'
+            return units / name, units / 'multi-user.target.wants' / name
+
+        def fake_reboot(self, n=1):
+            """What a reboot changes: the boot id, and transient timers are gone."""
+            earlier = f'earlier-boot-{n}'
+            for name in ('before.json', 'boot.json'):
+                path = self.root / name
+                if path.exists():
+                    path.write_text(json.dumps(dict(json.loads(path.read_text()), boot_id=earlier)))
+            for name in ('boot_id', 'boot_id.rearmed'):
+                if (self.root / name).exists():
+                    (self.root / name).write_text(earlier + '\n')
+            for armed in self.state.glob('armed-*'):
+                armed.unlink()
+            (self.state / 'start-ssh.service').write_text('99999\n')  # every unit restarted
+
+        def test_apply_installs_boot_hook_and_accept_removes_it(self):
+            self.ok('--apply')
+            unit, link = self.boot_files()
+            text = unit.read_text()
+            self.assertIn(f'"{self.root / self.variant.TEMPLATE}" --boot', text)
+            self.assertIn('After=multi-user.target', text)
+            self.assertEqual(os.readlink(link), str(unit))
+            self.ok('--accept')
+            self.assertFalse(unit.exists() or link.is_symlink())
+
+        def test_rollback_removes_boot_hook(self):
+            self.ok('--apply')
+            self.ok('--rollback')
+            unit, link = self.boot_files()
+            self.assertFalse(unit.exists() or link.is_symlink())
+
+        def test_boot_off_installs_no_hook(self):
+            self.cfg['on_boot'] = 'off'
+            self.ok('--apply')
+            self.assertFalse(Path(self.cfg['boot_unit_dir']).exists())
+            self.assertFalse(self.status()['boot_hook'])
+            self.fails('--boot', 'ON_BOOT is off')
+
+        def test_boot_without_reboot_does_nothing(self):
+            self.ok('--apply')
+            self.assertIn('PASS boot: no reboot since the window was armed', self.ok('--boot'))
+            self.assertEqual(self.live.read_bytes(), b'new\n')
+            self.assertTrue(self.boot_files()[1].is_symlink())
+
+        def test_boot_after_reboot_rolls_back(self):
+            self.ok('--apply')
+            self.fake_reboot()
+            self.assertIn('PASS rolled back', self.ok('--boot'))
+            self.assertEqual(self.live.read_bytes(), b'old\n')
+            self.assertEqual(self.marker('ROLLED_BACK.json')['invariants_differ'], [])
+            self.assertFalse(self.boot_files()[1].is_symlink())
+
+        def test_rearm_once_then_roll_back_on_the_next_boot(self):
+            self.cfg['on_boot'] = 'rearm'
+            self.ok('--apply')
+            self.fake_reboot(1)
+            out = self.ok('--boot')
+            self.assertIn('PASS boot: re-armed after reboot', out)
+            self.assertEqual(self.armed(), [self.root.name + '-rollback-1'])
+            self.assertIn('PASS staged files installed', self.ok('--verify'))  # starts ignored
+            self.assertIn('no reboot since', self.ok('--boot'))
+            self.fake_reboot(2)
+            self.assertIn('PASS rolled back', self.ok('--boot'))
+            self.assertEqual(self.live.read_bytes(), b'old\n')
+
+        def test_boot_after_accept_removes_a_leftover_hook(self):
+            self.ok('--apply')
+            self.ok('--accept')
+            unit, link = self.boot_files()
+            unit.write_text('[Unit]\n')
+            link.symlink_to(unit)
+            self.assertIn('PASS boot: nothing pending, ACCEPTED.json exists', self.ok('--boot'))
+            self.assertFalse(unit.exists() or link.is_symlink())
+
+        def test_failed_boot_hook_aborts_apply_before_any_write(self):
+            Path(self.cfg['boot_unit_dir']).write_text('not a directory\n')
+            self.fails('--apply', self.cfg['boot_unit_dir'])
+            self.assertEqual(self.armed(), [])
+            self.assertEqual(self.live.read_bytes(), b'old\n')
+            self.assertFalse((self.root / 'before.json').exists())
+            Path(self.cfg['boot_unit_dir']).unlink()
+            self.ok('--apply')
 
         # --- user scope ----------------------------------------------------------
 
@@ -616,7 +780,8 @@ class Shared:
         def test_sleep_timer_rolls_back_unaccepted_change(self):
             if not self.variant.SUPPORTS_SLEEP_TIMER:
                 self.skipTest('variant needs systemd')
-            self.cfg.update(supervisor='none', rollback_after=2, units=[], protected_units=[])
+            self.cfg.update(supervisor='none', rollback_after=2, units=[], protected_units=[],
+                            on_boot='off')
             self.ok('--apply')
             self.assertEqual(self.live.read_bytes(), b'new\n')
             self.assertTrue(self.wait_for((self.root / 'ROLLED_BACK.json').exists),
@@ -625,10 +790,17 @@ class Shared:
             self.assertFalse(self.dropin.exists())
             self.assertIn('PASS rolled back', (self.root / 'rollback.log').read_text())
 
+        def test_boot_hook_needs_systemd(self):
+            if not self.variant.SUPPORTS_SLEEP_TIMER:
+                self.skipTest('variant needs systemd')
+            self.cfg.update(supervisor='none', units=[], protected_units=[])
+            self.fails('--check', 'ON_BOOT needs systemd')
+
         def test_sleep_timer_survives_hangup(self):
             if not self.variant.SUPPORTS_SLEEP_TIMER:
                 self.skipTest('variant needs systemd')
-            self.cfg.update(supervisor='none', rollback_after=2, units=[], protected_units=[])
+            self.cfg.update(supervisor='none', rollback_after=2, units=[], protected_units=[],
+                            on_boot='off')
             self.ok('--apply')
             pid = int((self.root / 'timer.id').read_text().split()[0])
             os.kill(pid, signal.SIGHUP)  # what the session's end delivers
@@ -639,7 +811,8 @@ class Shared:
         def test_sleep_timer_is_extended(self):
             if not self.variant.SUPPORTS_SLEEP_TIMER:
                 self.skipTest('variant needs systemd')
-            self.cfg.update(supervisor='none', rollback_after=2, units=[], protected_units=[])
+            self.cfg.update(supervisor='none', rollback_after=2, units=[], protected_units=[],
+                            on_boot='off')
             self.ok('--apply')
             self.ok('--extend', '5')
             time.sleep(3)
@@ -652,7 +825,8 @@ class Shared:
         def test_sleep_timer_is_cancelled_by_accept(self):
             if not self.variant.SUPPORTS_SLEEP_TIMER:
                 self.skipTest('variant needs systemd')
-            self.cfg.update(supervisor='none', rollback_after=3, units=[], protected_units=[])
+            self.cfg.update(supervisor='none', rollback_after=3, units=[], protected_units=[],
+                            on_boot='off')
             self.ok('--apply')
             self.assertIn('"timer_active": true', self.ok('--status'))
             self.ok('--accept')
