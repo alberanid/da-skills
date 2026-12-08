@@ -37,7 +37,8 @@ owns and their `systemctl --user` units, no root).
    `BACKUP_BASE` (a literal `<base>`) first. Keep `ON_BOOT = 'rollback'` (a
    reboot while pending rolls back); take `'rearm'` when the change needs a
    reboot before it can be read back, and `'off'` only where there is no
-   systemd. Keep `ON_EXPIRY = 'rollback'` unless the user asks for
+   boot hook (`deploy.sh` without systemd uses an OpenWrt `rc.d` or OpenRC
+   `local.d` script; preflight says when neither exists). Keep `ON_EXPIRY = 'rollback'` unless the user asks for
    accept-on-expiry and the change cannot cut remote access (see
    [REFERENCE.md](REFERENCE.md#expiry-policy)).
    `FILES` holds each file's mode/owner and the `base`: a sha256 prefix of

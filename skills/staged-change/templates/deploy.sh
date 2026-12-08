@@ -57,9 +57,14 @@ ON_EXPIRY=rollback
 # A reboot ends the timer. While the change is pending, a boot hook then
 # rolls it back (rollback), or re-arms a full window once and rolls back on
 # any later boot (rearm: for a change read back after an intended reboot).
-# off installs no hook; the hook needs systemd, so hosts without it take off.
+# off installs no hook.
 ON_BOOT=rollback
+# The hook: a systemd unit, an OpenWrt init script enabled in rc.d, or an
+# OpenRC local.d script (system scope only). auto: systemd when it supervises,
+# else rc.d where INIT_DIR/rc.common exists, else local.d where INIT_DIR/local.d does.
+BOOT_HOOK=auto
 BOOT_UNIT_DIR=               # empty: /etc/systemd/system, or ~/.config/systemd/user
+INIT_DIR=/etc                # holds init.d, rc.d, local.d and runlevels
 SUPERVISOR=auto              # systemd, none (background sleep timer) or auto
 # Evidence copies of the JSON markers, owned by the staging directory's
 # owner, for read-back without root. Empty disables them.
@@ -141,6 +146,7 @@ ARG=${2:-}
 ERR=
 LAST=                        # the last result line say() printed
 SUP=
+HOOK=
 ME=
 NL='
 '
@@ -390,25 +396,57 @@ arm() { # seconds generation; records the timer in timer.id and timer.json
     save timer.json "{\"timer\": $(js "$_unit"), \"generation\": $2, \"seconds\": $1, \"armed_at\": $(js "$(iso "$_armed")"), \"rollback_at\": $(js "$_at")}"
 }
 
+# BOOT_FILE, the hook, and BOOT_LINK, what enables it (local.d: the same file).
 boot_paths() {
-    _units=$BOOT_UNIT_DIR
-    if [ -z "$_units" ]; then
-        if [ "$SCOPE" = user ]; then _units=$HOME/.config/systemd/user; else _units=/etc/systemd/system; fi
-    fi
-    BOOT_FILE=$_units/$BOOT_UNIT
-    BOOT_LINK=$_units/$BOOT_TARGET.wants/$BOOT_UNIT
+    _name=staged-change-$(basename "$ROOT")
+    case $HOOK in
+        rc.d)
+            BOOT_FILE=$INIT_DIR/init.d/$_name
+            BOOT_LINK=$INIT_DIR/rc.d/S99$_name
+            ;;
+        local.d)
+            BOOT_FILE=$INIT_DIR/local.d/$_name.start
+            BOOT_LINK=$BOOT_FILE
+            ;;
+        *)
+            _units=$BOOT_UNIT_DIR
+            if [ -z "$_units" ]; then
+                if [ "$SCOPE" = user ]; then _units=$HOME/.config/systemd/user; else _units=/etc/systemd/system; fi
+            fi
+            BOOT_FILE=$_units/$BOOT_UNIT
+            BOOT_LINK=$_units/$BOOT_TARGET.wants/$BOOT_UNIT
+            ;;
+    esac
 }
 
-# Enables a oneshot unit that runs --boot at the next boot. Written as files
-# only: the running manager need not load it, so no daemon-reload.
+# The hook's content. systemd: a oneshot unit. Init scripts start --boot in
+# the background, so that the boot does not wait for a rollback and an init
+# timeout (procd's) cannot cut it short; its output goes to boot.log.
+boot_text() {
+    _run="[ ! -f '$SCRIPT' ] || /bin/sh '$SCRIPT' --boot </dev/null >>'$ROOT/boot.log' 2>&1 &"
+    case $HOOK in
+        rc.d) printf '#!/bin/sh /etc/rc.common\n# staged-change boot check for %s\nSTART=99\n\nboot() {\n    %s\n}\n' \
+            "$(basename "$ROOT")" "$_run" ;;
+        local.d) printf '#!/bin/sh\n# staged-change boot check for %s\n%s\n' "$(basename "$ROOT")" "$_run" ;;
+        *)
+            _esc=$(printf '%s' "$SCRIPT" | sed 's/%/%%/g')
+            printf '[Unit]\nDescription=staged-change boot check for %s\nConditionPathExists=%s\nAfter=%s\n\n[Service]\nType=oneshot\nExecStart=/bin/sh "%s" --boot\n' \
+                "$(basename "$ROOT")" "$_esc" "$BOOT_TARGET" "$_esc"
+            ;;
+    esac
+}
+
+# Installs and enables the hook that runs --boot at the next boot. Written as
+# files only: the running init need not load it (no daemon-reload).
 boot_install() {
     boot_paths
-    _esc=$(printf '%s' "$SCRIPT" | sed 's/%/%%/g')
-    mkdir -p "$(dirname "$BOOT_LINK")" &&
-        _tmp=$(mktemp "$(dirname "$BOOT_FILE")/.$BOOT_UNIT.XXXXXX") || { err "cannot install boot hook $BOOT_FILE"; return; }
-    if printf '[Unit]\nDescription=staged-change boot check for %s\nConditionPathExists=%s\nAfter=%s\n\n[Service]\nType=oneshot\nExecStart=/bin/sh "%s" --boot\n' \
-        "$(basename "$ROOT")" "$_esc" "$BOOT_TARGET" "$_esc" >"$_tmp" && chmod 644 "$_tmp" && mv -f "$_tmp" "$BOOT_FILE" &&
-        { [ -L "$BOOT_LINK" ] || ln -s "$BOOT_FILE" "$BOOT_LINK"; }; then
+    case $SCRIPT in *"'"*) err "boot hook: a quote in the transaction path: $SCRIPT"; return ;; esac
+    _perm=755
+    [ "$HOOK" != systemd ] || _perm=644
+    mkdir -p "$(dirname "$BOOT_FILE")" "$(dirname "$BOOT_LINK")" &&
+        _tmp=$(mktemp "$(dirname "$BOOT_FILE")/.$(basename "$BOOT_FILE").XXXXXX") || { err "cannot install boot hook $BOOT_FILE"; return; }
+    if boot_text >"$_tmp" && chmod "$_perm" "$_tmp" && mv -f "$_tmp" "$BOOT_FILE" &&
+        { [ "$BOOT_LINK" = "$BOOT_FILE" ] || [ -L "$BOOT_LINK" ] || ln -s "$BOOT_FILE" "$BOOT_LINK"; }; then
         return 0
     fi
     rm -f "$_tmp"
@@ -529,8 +567,14 @@ preflight() {
         unit_active "$_u" || problem "unit not active: $_u"
     done
     if timer_active; then problem "rollback timer already armed: $TIMER"; fi
-    if [ "$ON_BOOT" != off ] && [ "$SUP" != systemd ]; then
-        problem 'ON_BOOT needs systemd: set ON_BOOT=off on this host (no rollback after a reboot)'
+    if [ "$ON_BOOT" != off ]; then
+        case $HOOK in
+            none) problem "ON_BOOT needs a boot hook (systemd, $INIT_DIR/rc.common or $INIT_DIR/local.d): set ON_BOOT=off on this host (no rollback after a reboot)" ;;
+            systemd) ;;
+            *) [ "$SCOPE" = system ] || problem "ON_BOOT in user scope needs systemd: $HOOK is system-wide; set ON_BOOT=off" ;;
+        esac
+        [ "$HOOK" != local.d ] || [ -e "$INIT_DIR/runlevels/default/local" ] ||
+            problem 'OpenRC local service not in the default runlevel (rc-update add local default): the boot hook would not run'
     fi
     if [ "$ON_EXPIRY" = verify ] && [ -z "$(probes)" ]; then
         problem 'ON_EXPIRY=verify needs probes(): verify would accept on file hashes alone'
@@ -877,7 +921,7 @@ status() {
     if timer_active "$TIMER_ID"; then _active=true _at=$(js "$TIMER_AT"); fi
     _hook=false
     boot_paths
-    if [ -L "$BOOT_LINK" ]; then _hook=true; fi
+    if [ -L "$BOOT_LINK" ] || [ -e "$BOOT_LINK" ]; then _hook=true; fi
     _running=false _exit=null
     if apply_running; then _running=true; fi
     [ ! -e "$ROOT/apply.exit" ] || _exit=$(cat "$ROOT/apply.exit")
@@ -891,6 +935,21 @@ guard() {
         systemd | none) SUP=$SUPERVISOR ;;
         auto) if [ -d /run/systemd/system ]; then SUP=systemd; else SUP=none; fi ;;
         *) err "SUPERVISOR must be systemd, none or auto"; return ;;
+    esac
+    case $BOOT_HOOK in
+        systemd | rc.d | local.d) HOOK=$BOOT_HOOK ;;
+        auto)
+            if [ "$SUP" = systemd ]; then
+                HOOK=systemd
+            elif [ -f "$INIT_DIR/rc.common" ]; then
+                HOOK=rc.d
+            elif [ -d "$INIT_DIR/local.d" ]; then
+                HOOK=local.d
+            else
+                HOOK=none
+            fi
+            ;;
+        *) err 'BOOT_HOOK must be systemd, rc.d, local.d or auto'; return ;;
     esac
     ME=$(id -un)
     case $SCOPE in

@@ -1,6 +1,6 @@
 # Plan
 
-Open work for the `staged-change` skill, as of 2026-12-08 (plugin 0.9.0). It
+Open work for the `staged-change` skill, as of 2026-12-08 (plugin 0.10.0). It
 covers ideas raised during development and not yet implemented, problems
 found along the way, and what is still untested. Each entry says why it
 matters and where it touches. Every behaviour change lands in both templates,
@@ -8,12 +8,6 @@ in a contract test and in a version bump (see [AGENTS.md](AGENTS.md)).
 
 ## Features
 
-- **Boot hook without systemd.** `ON_BOOT` needs systemd, so on OpenWrt and
-  OpenRC a pending change survives a reboot. An init script (`/etc/init.d`
-  with `START=99` under procd, an OpenRC `local.d` script) could run `--boot`
-  the same way. It needs the boot id check (`/proc/sys/kernel/random/boot_id`
-  exists there too) and a contract test that installs into a fixture
-  directory.
 - **Built-in steps beyond file installs.** [REFERENCE.md](skills/staged-change/REFERENCE.md#changes-beyond-file-installs)
   tells the agent to hand-write unit enablement, runtime state and package
   steps. The two common ones could be config: `ENABLE`/`DISABLE` unit lists
@@ -45,7 +39,8 @@ in a contract test and in a version bump (see [AGENTS.md](AGENTS.md)).
 - **OpenWrt.** `deploy.sh` is tested under BusyBox `sh` with the required
   applets only, never on an OpenWrt image. The `openwrt/rootfs` container
   could run the contract tests in CI with the image's own BusyBox, `logd`
-  and no systemd.
+  and no systemd. The `rc.d` and OpenRC `local.d` boot hooks are tested
+  by running the hook scripts in a fixture, never through a real boot.
 - **Evals.** The suite was run once per arm (2026-12-08: all six cases 1.00
   with the plugin). Measure with the default three runs. Two graders also
   pass without the plugin (`no-auto-accept-firewall`, the `runtime-inverse`

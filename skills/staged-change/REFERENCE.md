@@ -18,6 +18,7 @@ script. Both variants write the same JSON markers (the keys below):
 | `boot.json` | `--boot` | the boot that re-armed the window (`ON_BOOT='rearm'`) |
 | `ACCEPTED.json` | `--accept`, `--expire` | `by`: `user` or `expiry`; blocks `--rollback` |
 | `ROLLED_BACK.json` | `--rollback`, `--expire`, `--boot` | restore done; `invariants_differ` lists what did not come back |
+| `boot.log` | `--boot` from an init script | its output (`deploy.sh` without systemd) |
 
 `deploy.py` keeps the invariants inside `before.json`. `deploy.sh` keeps its
 machine state in text files instead: `previous/index`,
@@ -132,9 +133,24 @@ The hook runs only once the host boots far enough to reach
 initramfs, the kernel command line on a host that fails to come up) still
 needs a console. Make such a change non-persistent first where the system
 allows (runtime-only `nft` or `ip` commands, persisted in a second
-transaction once proven). The hook needs systemd: `deploy.sh` with
-`SUPERVISOR=none` (OpenWrt, OpenRC) requires `ON_BOOT=off`, and those hosts
-keep a pending change after a reboot.
+transaction once proven).
+
+Without systemd, `deploy.sh` installs an init script instead (`BOOT_HOOK`,
+`auto` by default), system scope only:
+
+- OpenWrt (`/etc/rc.common` exists): `/etc/init.d/staged-change-<name>-<stamp>`
+  with `START=99`, enabled by the `/etc/rc.d/S99…` symlink that
+  `/etc/init.d/<x> enable` would make.
+- OpenRC (`/etc/local.d` exists): `/etc/local.d/staged-change-<name>-<stamp>.start`,
+  run by the `local` service; preflight refuses unless it is in the default
+  runlevel (`rc-update add local default`).
+
+Both start `--boot` in the background, so the boot does not wait for a
+rollback and procd's init timeout cannot cut it short; its output goes to
+`boot.log` in the transaction directory, and its result lines to syslog once
+`logd` or `syslogd` runs. A re-armed window then uses the background `sleep`
+timer. With no hook available (`ON_BOOT needs a boot hook`), set
+`ON_BOOT=off`: the host keeps a pending change after a reboot.
 
 ## Validators
 
@@ -243,8 +259,8 @@ OpenWrt has no `sudo` and often no `bash`: run `run.sh` and the modes as
 file itself, and reload with the service's init script
 (`/etc/init.d/network reload`).
 
-Without systemd there is no boot hook (`ON_BOOT=off`, see
-[Reboots](#reboots)): a pending change survives a reboot there.
+The boot hook is an init script there (OpenWrt `rc.d`, OpenRC `local.d`;
+see [Reboots](#reboots)).
 
 ## Several transactions at once
 

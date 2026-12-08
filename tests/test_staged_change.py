@@ -194,6 +194,8 @@ class ShVariant(Variant):
             f"ON_EXPIRY={q(cfg['on_expiry'])}",
             f"ON_BOOT={q(cfg['on_boot'])}",
             f"BOOT_UNIT_DIR={q(cfg['boot_unit_dir'])}",
+            f"BOOT_HOOK={cfg.get('boot_hook', 'auto')}",
+            f"INIT_DIR={q(cfg['init_dir'])}",
             f"SUPERVISOR={cfg.get('supervisor', 'systemd')}",
             f"STAGE_OUT={q(cfg['stage_out'] or '')}",
             f"FILES={q(chr(10) + lines + chr(10))}",
@@ -269,6 +271,7 @@ class Shared:
                 'rollback_after': 600, 'stage_out': None, 'on_expiry': 'rollback', 'syslog': True,
                 'secret_files': [],
                 'on_boot': 'rollback', 'boot_unit_dir': str(base / 'units'),
+                'init_dir': str(base / 'init'),
                 'files': [(str(self.live), 'app.conf', 0o644, self.sha(self.live)[:16]),
                           (str(self.dropin), 'unit.conf', 0o644, '')],
                 'reload': [['systemctl', 'daemon-reload'], ['systemctl', 'restart', 'app']],
@@ -1021,11 +1024,89 @@ class Shared:
             self.assertFalse(self.dropin.exists())
             self.assertIn('PASS rolled back', (self.root / 'rollback.log').read_text())
 
-        def test_boot_hook_needs_systemd(self):
+        def test_boot_hook_needs_an_init_system(self):
             if not self.variant.SUPPORTS_SLEEP_TIMER:
                 self.skipTest('variant needs systemd')
             self.cfg.update(supervisor='none', units=[], protected_units=[])
-            self.fails('--check', 'ON_BOOT needs systemd')
+            self.fails('--check', 'ON_BOOT needs a boot hook')
+
+        def init_hook(self, kind):
+            """A host without systemd whose init is OpenWrt's (rc.d) or OpenRC (local.d)."""
+            init = Path(self.cfg['init_dir'])
+            if kind == 'rc.d':
+                init.mkdir()
+                (init / 'rc.common').write_text('# OpenWrt\n')
+            else:
+                (init / 'local.d').mkdir(parents=True)
+                (init / 'runlevels' / 'default').mkdir(parents=True)
+                (init / 'init.d').mkdir()
+                (init / 'init.d' / 'local').write_text('#!/sbin/openrc-run\n')
+                (init / 'runlevels' / 'default' / 'local').symlink_to(init / 'init.d' / 'local')
+            self.cfg.update(supervisor='none', units=[], protected_units=[])
+            return init
+
+        def run_boot_hook(self, kind, init, done):
+            """What the init system runs at boot; --boot runs in the background."""
+            name = 'staged-change-' + self.root.name
+            if kind == 'rc.d':  # /etc/rc.common sources the script and calls boot()
+                script = init / 'rc.d' / f'S99{name}'
+                command = ['sh', '-c', '. "$1"; boot', 'rc.common', str(script)]
+            else:
+                command = [str(init / 'local.d' / f'{name}.start')]
+            subprocess.run(command, env=self.env(), check=True, timeout=30)
+            log = self.root / 'boot.log'
+
+            def output():
+                return log.read_text() if log.exists() else ''
+            self.assertTrue(self.wait_for(lambda: done in output()), output())
+
+        def test_init_boot_hooks_roll_back_after_reboot(self):
+            if not self.variant.SUPPORTS_SLEEP_TIMER:
+                self.skipTest('variant needs systemd')
+            for kind in ('rc.d', 'local.d'):
+                with self.subTest(kind):
+                    self.setUp()
+                    init = self.init_hook(kind)
+                    self.ok('--apply')
+                    name = 'staged-change-' + self.root.name
+                    if kind == 'rc.d':
+                        hook, link = init / 'init.d' / name, init / 'rc.d' / f'S99{name}'
+                        self.assertEqual(os.readlink(link), str(hook))
+                        self.assertIn('START=99', hook.read_text())
+                    else:
+                        hook = link = init / 'local.d' / f'{name}.start'
+                    self.assertTrue(os.access(hook, os.X_OK))
+                    self.assertTrue(self.status()['boot_hook'])
+                    self.run_boot_hook(kind, init, 'PASS boot: no reboot since')
+                    self.assertEqual(self.live.read_bytes(), b'new\n')
+                    self.fake_reboot()
+                    self.run_boot_hook(kind, init, 'PASS rolled back')
+                    self.assertEqual(self.live.read_bytes(), b'old\n')
+                    self.assertFalse(os.path.lexists(hook) or os.path.lexists(link))
+                    self.tearDown()
+
+        def test_init_boot_hook_is_removed_by_accept(self):
+            if not self.variant.SUPPORTS_SLEEP_TIMER:
+                self.skipTest('variant needs systemd')
+            init = self.init_hook('rc.d')
+            self.ok('--apply')
+            self.ok('--accept')
+            self.assertEqual([*(init / 'rc.d').iterdir(), *(init / 'init.d').iterdir()], [])
+            self.assertFalse(self.status()['boot_hook'])
+
+        def test_local_d_hook_needs_the_local_service(self):
+            if not self.variant.SUPPORTS_SLEEP_TIMER:
+                self.skipTest('variant needs systemd')
+            init = self.init_hook('local.d')
+            (init / 'runlevels' / 'default' / 'local').unlink()
+            self.fails('--check', 'rc-update add local default')
+
+        def test_init_boot_hook_is_system_scope_only(self):
+            if not self.variant.SUPPORTS_SLEEP_TIMER:
+                self.skipTest('variant needs systemd')
+            self.init_hook('rc.d')
+            self.cfg['scope'] = 'user'
+            self.fails('--check', 'ON_BOOT in user scope needs systemd')
 
         def test_sleep_timer_survives_hangup(self):
             if not self.variant.SUPPORTS_SLEEP_TIMER:
