@@ -17,6 +17,7 @@ Other harnesses read the same skill directories (the
 Codex, OpenCode, pi and omp. Clone the repository and link each skill:
 
 ```sh
+mkdir -p ~/src
 git clone https://github.com/alberanid/da-skills ~/src/da-skills
 mkdir -p ~/.agents/skills
 ln -s ~/src/da-skills/skills/staged-change ~/.agents/skills/staged-change
