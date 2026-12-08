@@ -22,7 +22,7 @@ POSIX sh variant with the same modes, files and output lines.
               now: the new timer is armed before the old one is cancelled
   --accept    verify, mark accepted, cancel the timed rollback
   --rollback  restore the originals; refused once accepted
-  --status    read-only: markers, timer state and rollback time
+  --status    read-only: markers, timer state, rollback time, detached apply
   --expire    run by the timer: ON_EXPIRY decides between rollback and accept
   --boot      run at boot while the change is pending: ON_BOOT decides
 
@@ -588,6 +588,15 @@ def apply():
 DETACHED = '"$0" "$1" --apply >>"$2" 2>&1; echo $? >"$3.tmp" && mv -f "$3.tmp" "$3"'
 
 
+APPLY_UNIT = ROOT.name + '-apply'
+
+
+def apply_running():
+    """True while a detached apply has started and not yet written apply.exit."""
+    return ((ROOT / 'apply.log').exists() and not (ROOT / 'apply.exit').exists()
+            and systemctl('is-active', APPLY_UNIT + '.service') == 'active')
+
+
 def apply_detached():
     log, result = ROOT / 'apply.log', ROOT / 'apply.exit'
     if (ROOT / 'before.json').exists():
@@ -596,21 +605,20 @@ def apply_detached():
         os.close(os.open(log, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
     except FileExistsError:
         raise Fail(f'apply already started: see {log} and --status') from None
-    unit = ROOT.name + '-apply'
     try:
-        run('systemd-run', *MANAGER, '--unit=' + unit, '--collect', '--quiet', '/bin/sh', '-c',
-            DETACHED, sys.executable, str(ROOT / SCRIPT), str(log), str(result))
+        run('systemd-run', *MANAGER, '--unit=' + APPLY_UNIT, '--collect', '--quiet',
+            '/bin/sh', '-c', DETACHED, sys.executable, str(ROOT / SCRIPT), str(log), str(result))
     except BaseException:
         log.unlink()
         raise
-    print(f'Apply detached as {unit}.service; output in {log}', flush=True)
+    print(f'Apply detached as {APPLY_UNIT}.service; output in {log}', flush=True)
     try:
         while not result.exists():
-            if systemctl('is-active', unit + '.service') != 'active' and not result.exists():
+            if not apply_running() and not result.exists():
                 raise Fail(f'apply ended without a result: see {log} and --status')
             time.sleep(1)
     except KeyboardInterrupt:
-        print(f'FAIL apply-detached: stopped following; the apply goes on in {unit}.service, '
+        print(f'FAIL apply-detached: stopped following; the apply goes on in {APPLY_UNIT}.service, '
               f'output in {log}')
         return 130
     sys.stdout.write(log.read_text())
@@ -743,9 +751,11 @@ def status():
                if (ROOT / m).exists()]
     timer = timer_state()
     active = timer_active(timer['timer'])
+    code = (ROOT / 'apply.exit').read_text().strip() if (ROOT / 'apply.exit').exists() else ''
     state = {'transaction': str(ROOT), 'markers': markers, 'timer_active': active,
              'rollback_at': timer.get('rollback_at') if active else None,
-             'boot_hook': os.path.lexists(boot_paths()[1])}
+             'boot_hook': os.path.lexists(boot_paths()[1]),
+             'apply_running': apply_running(), 'apply_exit': int(code) if code.isdigit() else None}
     say('PASS status: ' + json.dumps(state))
 
 

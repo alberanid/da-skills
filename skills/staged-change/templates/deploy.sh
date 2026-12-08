@@ -25,7 +25,7 @@
 #               now: the new timer is armed before the old one is cancelled
 #   --accept    verify, mark accepted, cancel the timed rollback
 #   --rollback  restore the originals; refused once accepted
-#   --status    read-only: markers, timer state and rollback time
+#   --status    read-only: markers, timer state, rollback time, detached apply
 #   --expire    run by the timer: ON_EXPIRY decides between rollback and accept
 #   --boot      run at boot while the change is pending: ON_BOOT decides
 #
@@ -688,6 +688,17 @@ apply() {
     say "Applied at $(now); automatic rollback at $TIMER_AT (${ROLLBACK_AFTER}s after arming) unless accepted ($TIMER_ID)"
 }
 
+# True while a detached apply has started and not yet written apply.exit: its
+# unit with systemd, the shell in apply.pid without.
+apply_running() {
+    [ -e "$ROOT/apply.log" ] && [ ! -e "$ROOT/apply.exit" ] || return 1
+    if [ "$SUP" = systemd ]; then
+        [ "$(sctl is-active "$(basename "$ROOT")-apply.service" 2>/dev/null)" = active ]
+    else
+        running_as "$(cat "$ROOT/apply.pid" 2>/dev/null)" detached-apply
+    fi
+}
+
 # --apply-detached: run --apply where a lost session cannot stop it, wait for
 # it, and end with its output and exit status. The detached shell writes
 # apply.exit last, renamed into place so that it is never read half-written.
@@ -708,16 +719,12 @@ apply_detached() {
         # As for the sleep timer: SIGHUP ignored, the flock's fd 9 closed.
         sh -c "trap '' HUP; $_run" detached-apply "$SCRIPT" "$ROOT/apply.log" "$ROOT/apply.exit" \
             </dev/null >/dev/null 2>&1 9<&- &
-        _unit=$! _shown="PID $!"
+        echo $! >"$ROOT/apply.pid"
+        _shown="PID $!"
     fi
     echo "Apply detached as $_shown; output in $ROOT/apply.log"
     until [ -e "$ROOT/apply.exit" ]; do
-        if [ "$SUP" = systemd ]; then
-            [ "$(sctl is-active "$_unit.service" 2>/dev/null)" = active ] && _alive=1 || _alive=
-        else
-            running_as "$_unit" detached-apply && _alive=1 || _alive=
-        fi
-        if [ -z "$_alive" ] && [ ! -e "$ROOT/apply.exit" ]; then
+        if ! apply_running && [ ! -e "$ROOT/apply.exit" ]; then
             err "apply ended without a result: see $ROOT/apply.log and --status"
             return
         fi
@@ -871,7 +878,11 @@ status() {
     _hook=false
     boot_paths
     if [ -L "$BOOT_LINK" ]; then _hook=true; fi
-    say "PASS status: {\"transaction\": $(js "$ROOT"), \"markers\": [$_markers], \"timer_active\": $_active, \"rollback_at\": $_at, \"boot_hook\": $_hook}"
+    _running=false _exit=null
+    if apply_running; then _running=true; fi
+    [ ! -e "$ROOT/apply.exit" ] || _exit=$(cat "$ROOT/apply.exit")
+    case $_exit in '' | *[!0-9]*) _exit=null ;; esac
+    say "PASS status: {\"transaction\": $(js "$ROOT"), \"markers\": [$_markers], \"timer_active\": $_active, \"rollback_at\": $_at, \"boot_hook\": $_hook, \"apply_running\": $_running, \"apply_exit\": $_exit}"
 }
 
 guard() {

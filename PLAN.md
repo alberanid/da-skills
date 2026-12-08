@@ -1,6 +1,6 @@
 # Plan
 
-Open work for the `staged-change` skill, as of 2026-12-08 (plugin 0.8.0). It
+Open work for the `staged-change` skill, as of 2026-12-08 (plugin 0.9.0). It
 covers ideas raised during development and not yet implemented, problems
 found along the way, and what is still untested. Each entry says why it
 matters and where it touches. Every behaviour change lands in both templates,
@@ -21,10 +21,6 @@ in a contract test and in a version bump (see [AGENTS.md](AGENTS.md)).
   values recorded before and set back on rollback. The sysctl case matters
   because deleting a `sysctl.d` file does not restore the running value; an
   eval case already checks that the agent handles this.
-- **Detached apply in `--status`.** After a lost session, `--status` shows the
-  markers and the timer but not whether the detached apply is still running
-  or how it ended. Add `apply_running` and `apply_exit` from the unit (or PID)
-  and `apply.exit`.
 - **Several transactions at once.** Applying dependent transactions from one
   `run.sh` is documented as a manual pattern (apply in order, roll back in
   reverse). A group file listing the transactions, with one `--accept` and

@@ -576,7 +576,8 @@ class Shared:
             rollback_at = datetime.fromisoformat(state.pop('rollback_at'))
             self.assertEqual(state, {'transaction': str(self.root), 'timer_active': True,
                                      'markers': ['before.json', 'verified.json'],
-                                     'boot_hook': True})
+                                     'boot_hook': True, 'apply_running': False,
+                                     'apply_exit': None})
             self.assertAlmostEqual(rollback_at.timestamp(), time.time() + 600, delta=30)
             self.ok('--accept')
             self.assertEqual(self.status()['rollback_at'], None)
@@ -967,6 +968,8 @@ class Shared:
             self.assertEqual([line.split(': ', 1)[0] for line in self.syslog()],
                              [f'staged-change user.notice {self.root.name} --apply'] * 2)
             self.fails('--apply-detached', 'transaction already used')
+            self.assertEqual((self.status()['apply_running'], self.status()['apply_exit']),
+                             (False, 0))
             self.ok('--accept')
 
         def test_detached_apply_ends_with_the_apply_result(self):
@@ -983,6 +986,10 @@ class Shared:
             self.fails('--apply-detached', 'apply ended without a result')
             self.assertEqual(self.live.read_bytes(), b'old\n')
             self.fails('--apply-detached', 'apply already started')
+            self.assertEqual((self.status()['apply_running'], self.status()['apply_exit']),
+                             (False, None))
+            (self.state / f'down-{self.root.name}-apply.service').unlink()
+            self.assertTrue(self.status()['apply_running'])  # the unit is back up
 
         def test_failed_detach_leaves_the_transaction_unused(self):
             (self.state / 'fail-run').touch()
@@ -1050,7 +1057,7 @@ class Shared:
             if not self.variant.SUPPORTS_SLEEP_TIMER:
                 self.skipTest('variant needs systemd')
             self.cfg.update(supervisor='none', units=[], protected_units=[], on_boot='off',
-                            reload=[['sleep', '2']])
+                            reload=[['sleep', '3']])
             script = self.stage()
             follower = subprocess.Popen(self.variant.command(script, '--apply-detached'),
                                         env=self.env(), stdout=subprocess.PIPE,
@@ -1058,11 +1065,14 @@ class Shared:
             self.assertTrue(self.wait_for((self.root / 'before.json').exists))
             os.killpg(follower.pid, signal.SIGHUP)  # the session ends mid-apply
             self.assertEqual(follower.wait(timeout=10), -signal.SIGHUP, follower.stdout.read())
+            self.assertTrue(self.status()['apply_running'])
             self.assertTrue(self.wait_for((self.root / 'apply.exit').exists),
                             (self.root / 'apply.log').read_text())
             self.assertEqual((self.root / 'apply.exit').read_text(), '0\n',
                              (self.root / 'apply.log').read_text())
             self.assertEqual(self.live.read_bytes(), b'new\n')
+            self.assertEqual((self.status()['apply_running'], self.status()['apply_exit']),
+                             (False, 0))
             self.ok('--accept')
 
         def test_sleep_timer_is_cancelled_by_accept(self):

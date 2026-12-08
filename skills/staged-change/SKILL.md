@@ -86,7 +86,8 @@ same for the later modes.
 unit, so a session that drops mid-apply (an `sshd`, firewall or route change)
 does not stop it, and Ctrl-C stops only the wait for its output. If the
 session is lost, the output is in `<base>/<name>-<stamp>/apply.log`, and
-`--status` tells where the transaction stands.
+`--status` tells where the transaction stands: `apply_running` while the
+apply goes on, then `apply_exit`, its exit status.
 
 Say which `PASS` line to expect, and that the change rolls back by itself after
 `ROLLBACK_AFTER` (default 600 s) unless accepted, and on a reboot while

@@ -23,7 +23,8 @@ script. Both variants write the same JSON markers (the keys below):
 machine state in text files instead: `previous/index`,
 `previous/created_dirs`, `invariants.before`/`invariants.after` (one
 `key value` line each), `timer.id` (`id generation rollback_at`), `boot_id`
-and `boot_id.rearmed`, and, with `SUPERVISOR=none`, `rollback.log`.
+and `boot_id.rearmed`, and, with `SUPERVISOR=none`, `rollback.log` and
+`apply.pid` (the detached apply's shell).
 
 With `STAGE_OUT` set, each JSON file is copied there, owned by the staging
 directory's owner, mode 0600. Evidence holds hashes, modes and probe results:
@@ -203,7 +204,9 @@ it starts `--apply` as the transient unit `<name>-<stamp>-apply.service`
 SIGHUP), waits for it, prints its output and exits with its status. The apply
 writes to `apply.log`, then its exit status to `apply.exit`. If the session
 drops, or Ctrl-C stops the wait, the apply goes on: read `apply.log` and
-`--status` from a new session. A unit that ends without writing
+`--status` from a new session. `--status` reports `"apply_running": true`
+until the apply ends, then `"apply_exit"` (null when no detached apply
+finished). A unit that ends without writing
 `apply.exit` (killed, or the host rebooted) is reported as `apply ended
 without a result`. The detached apply runs in the unit's clean environment,
 the same as the rollback timer's.
@@ -281,7 +284,8 @@ back first, newest first.
 - **Detached apply ended without a result**: the unit or background shell
   died before writing `apply.exit`. `apply.log` holds what it printed;
   `--status` shows whether the files were installed and whether the timer is
-  armed, and the timer still rolls back unless accepted.
+  armed (`apply_running` false, `apply_exit` null), and the timer still
+  rolls back unless accepted.
 - **Rollback at boot refused**: the hook stays, and every boot logs the same
   `FAIL` in `journalctl -u <name>-<stamp>-boot.service` until the files are
   resolved by hand and the hook is removed (`--status` reports `boot_hook`).
