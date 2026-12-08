@@ -16,6 +16,21 @@ claude plugin validate --strict .
 request, with the tests on Python 3.9 and 3.14 and BusyBox installed. Keep the
 two in step.
 
+`evals/` holds behaviour evals (`claude plugin eval`): real prompts run
+through Claude with and without the plugin, graded on the transcript and the
+files written. They spend model calls on the runner's credential, so they stay
+out of CI; run them after changing a `SKILL.md`, a description or the
+templates' config block:
+
+```sh
+claude plugin eval . --allow-tools Write Edit --no-publish --max-cost-usd 20
+claude plugin eval . --case stage-sshd-change --runs 1 --ablation none --allow-tools Write Edit --no-publish
+```
+
+`stage-sshd-change` needs the `Write` grant; without it, it scores 0. Cases
+assert on template text (`def apply_detached():`, the `FILES` keys): update
+them with the template.
+
 Templates run on target hosts: `deploy.py` stays stdlib-only and Python 3.9
 compatible (`ruff.toml` pins `py39`); `deploy.sh` stays POSIX `sh` using only
 BusyBox applets: the `APPLETS` list in the tests and the one in REFERENCE.md
