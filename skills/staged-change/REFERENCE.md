@@ -11,6 +11,7 @@ script. Both variants write the same JSON markers (the keys below):
 |---|---|---|
 | `deploy.py` or `deploy.sh`, staged files | `run.sh` | the reviewed change |
 | `previous/` | `--apply` | originals, `NN-<basename>`, modes preserved |
+| `apply.log`, `apply.exit` | `--apply-detached` | the detached apply's output, and its exit status once it ends; `apply.log` claims the transaction |
 | `before.json` | `--apply` | `previous` (hash/mode/owner/group/copy, or null), `created_dirs`, `boot_id`; its presence makes the transaction used |
 | `timer.json` | `--apply`, `--extend` | armed timer (unit, or PID without systemd), `generation`, `seconds`, `armed_at`, `rollback_at` |
 | `verified.json` | `--apply`, `--verify`, `--accept` | last passing verification |
@@ -42,11 +43,35 @@ armed (one that already fired cannot be revived: stage a new transaction). If
 the old timer will not stop, it fails and names the old rollback time, which
 still holds.
 
-Every mode except `--check`
-and `--status` takes an exclusive lock on the transaction directory (`flock`;
+Every mode except `--check`, `--diff`, `--status` and the `--apply-detached`
+follower takes an exclusive lock on the transaction directory (`flock`;
 `deploy.sh` falls back to a `.lock` directory holding the PID). So a timer
 that fires while `--accept` is running waits for it, then finds
 `ACCEPTED.json` and does nothing.
+
+## Syslog
+
+With `SYSLOG` on (the default), every mode that takes the lock sends each of
+its result lines (`PASS`, `FAIL`, `Applied`) to syslog through `logger`:
+tag `staged-change`, facility `user`, `err` for `FAIL` and `notice` otherwise,
+message `<name>-<stamp> <mode>: <line>`. The read-only modes log nothing. So
+the host keeps the timeline of every transaction, including what the timer
+and the boot hook did while nobody watched: `journalctl -t staged-change`, or
+`logread -e staged-change` on OpenWrt; a central log collector picks it up
+with the rest. Logging is best effort: without `logger` or a syslog daemon the
+modes run unchanged.
+
+## Diff
+
+`--diff` prints, for each file, what `--apply` would change in the live file
+as it is now: mode, owner and group changes, `new file` for a file that does
+not exist yet, then a unified diff from the live content to the staged one
+(`diff -u` in `deploy.sh`, the same format from `difflib` in `deploy.py`; a
+binary file gets one line). It ends on `PASS diff: <n> of <m> files differ`.
+Like `--check` it is read-only, takes no lock and runs from the staging
+directory, without root where the live files are readable. It does not check
+drift against `base`: `--check` does. A file marked `secret` gets
+`content differs (secret: not shown)` instead of its diff.
 
 ## Expiry policy
 
@@ -160,14 +185,17 @@ in `verify()`, and test both directions in a fixture.
 ## Changes that can cut the SSH session
 
 When the change restarts `sshd`, rewrites the firewall, or moves the route the
-session uses, the apply can die with the session. The timer still restores the
-host, but the output is lost. Start the apply detached and read it from the
-journal:
-
-```sh
-sudo systemd-run --unit=<name>-<stamp>-apply sh ~/<name>-stage/run.sh
-journalctl -u <name>-<stamp>-apply.service
-```
+session uses, an apply running inside the session would die with it, halfway,
+leaving the timer to restore the host. So `run.sh` runs `--apply-detached`:
+it starts `--apply` as the transient unit `<name>-<stamp>-apply.service`
+(`systemd-run --collect`; without systemd, a background shell that ignores
+SIGHUP), waits for it, prints its output and exits with its status. The apply
+writes to `apply.log`, then its exit status to `apply.exit`. If the session
+drops, or Ctrl-C stops the wait, the apply goes on: read `apply.log` and
+`--status` from a new session. A unit that ends without writing
+`apply.exit` (killed, or the host rebooted) is reported as `apply ended
+without a result`. The detached apply runs in the unit's clean environment,
+the same as the rollback timer's.
 
 Keep a second session open over another path (console, out-of-band network)
 when one exists.
@@ -176,7 +204,8 @@ when one exists.
 
 Use `deploy.sh`. Besides shell builtins it runs `basename cat chmod chown cp
 cut date dirname grep head id ln mkdir mktemp mv pidof rm rmdir sed
-sha256sum sleep sort stat tr uname` (`flock` when present), all BusyBox applets. Builds
+sha256sum sleep sort stat tr uname` (`flock` when present), all BusyBox applets;
+`--diff` needs `diff`, and syslog needs `logger` (skipped without it). Builds
 trim applets (OpenWrt; Ubuntu's 1.37 has no `nohup`), so check before staging:
 
 ```sh
@@ -238,6 +267,10 @@ back first, newest first.
 - **`systemd-run` refuses** (the unit name already exists), or the boot hook
   cannot be written: the apply aborts before any write and the transaction
   stays unused. Inspect the leftover unit, then choose a new stamp.
+- **Detached apply ended without a result**: the unit or background shell
+  died before writing `apply.exit`. `apply.log` holds what it printed;
+  `--status` shows whether the files were installed and whether the timer is
+  armed, and the timer still rolls back unless accepted.
 - **Rollback at boot refused**: the hook stays, and every boot logs the same
   `FAIL` in `journalctl -u <name>-<stamp>-boot.service` until the files are
   resolved by hand and the hook is removed (`--status` reports `boot_hook`).

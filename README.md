@@ -30,16 +30,19 @@ the window, the host restores itself. Each mode ends on one `PASS`/`FAIL` line.
   contract in POSIX `sh` for hosts without Python (OpenWrt, BusyBox, Alpine),
   with a background `sleep` timer where systemd is missing.
 - [templates/run.sh](skills/staged-change/templates/run.sh): the apply step,
-  which copies the staging directory into the transaction directory.
-
-Per-file validators run on the staged copy before anything changes,
-`--extend` moves the rollback deadline, a boot hook rolls back a change still
-pending after a reboot (or re-arms once for a change that needs one), an
-opt-in expiry policy accepts a change that still verifies, and a user scope
-covers changes to a user's own files and `systemctl --user` units without
-root.
+  which copies the staging directory into the transaction directory and
+  applies from there, detached.
 - [REFERENCE.md](skills/staged-change/REFERENCE.md): extra state, hosts without
   systemd/Python, SSH-cutting changes, failure modes.
+
+Per-file validators run on the staged copy before anything changes,
+`--diff` shows what the apply will change, the apply runs detached so that a
+dropped SSH session cannot stop it halfway, `--extend` moves the rollback
+deadline, a boot hook rolls back a change still pending after a reboot (or
+re-arms once for a change that needs one), an opt-in expiry policy accepts a
+change that still verifies, every step is logged to syslog, and a user scope
+covers changes to a user's own files and `systemctl --user` units without
+root.
 
 The skill ships no hooks. The safety net is the rollback timer, which runs on
 the target host. A hook in the agent's harness could only pattern-match

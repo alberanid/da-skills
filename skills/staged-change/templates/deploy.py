@@ -9,8 +9,13 @@ POSIX sh variant with the same modes, files and output lines.
 
   --check     read-only preflight (drift, validators, health); runs from the staging
               directory too, without root where the files are readable
+  --diff      read-only: what --apply would change in each file; like --check,
+              from the staging directory too
   --apply     save originals, arm the timed rollback, install, reload, verify;
               a failure rolls back at once
+  --apply-detached
+              run --apply in a transient unit that a lost session cannot
+              stop; wait for it and print its output (apply.log, apply.exit)
   --verify    re-run the checks and rewrite verified.json
   --extend [SECONDS]
               re-arm the timed rollback SECONDS (default ROLLBACK_AFTER) from
@@ -21,9 +26,11 @@ POSIX sh variant with the same modes, files and output lines.
   --expire    run by the timer: ON_EXPIRY decides between rollback and accept
   --boot      run at boot while the change is pending: ON_BOOT decides
 
-Every mode ends on one PASS or FAIL line; FAIL exits 1.
+Every mode ends on one PASS or FAIL line (--apply: Applied); FAIL exits 1.
+The modes that change state also send these lines to syslog (SYSLOG).
 """
 import datetime
+import difflib
 import fcntl
 import grp
 import hashlib
@@ -48,6 +55,9 @@ SCOPE = 'system'
 BACKUP_BASE = Path('/root/.backups')
 REQUIRE_ROOT = True        # system scope; user scope refuses root
 ROLLBACK_AFTER = 600       # seconds until the automatic rollback
+# Result lines of the changing modes go to syslog through `logger`, tagged
+# staged-change: `journalctl -t staged-change` lists every transaction's steps.
+SYSLOG = True
 # When the timer fires unaccepted: 'rollback', or 'verify' (accept if --verify
 # passes, roll back if not). 'verify' needs probes(); it cannot see a change
 # that cuts remote access while the host still looks healthy to itself, so it
@@ -68,6 +78,7 @@ STAGE_OUT = None           # e.g. Path('/home/<user>/<name>-stage/out')
 # apply is refused before anything changes. Optional 'validate': a syntax
 # check run on the staged copy by --check and by --apply before arming; '%s'
 # in an argument becomes the staged file's path. Non-zero refuses the apply.
+# Optional 'secret': True: --diff names the file but prints none of its content.
 FILES = {
     # '/etc/ssh/sshd_config': {'src': 'sshd_config', 'mode': 0o644,
     #                          'owner': 'root', 'group': 'root', 'base': '0123456789ab',
@@ -105,6 +116,10 @@ TIMER = ROOT.name + '-rollback'
 MANAGER = ['--user'] if SCOPE == 'user' else []  # for systemctl and systemd-run
 BOOT_UNIT = ROOT.name + '-boot.service'
 BOOT_TARGET = 'default.target' if SCOPE == 'user' else 'multi-user.target'
+# Modes that take no lock and log nothing: the read-only ones, and the
+# --apply-detached follower, whose --apply does both.
+UNLOCKED = ('--check', '--diff', '--status', '--apply-detached')
+MODE = ''  # the running mode, set by main()
 
 
 class Fail(Exception):
@@ -117,6 +132,20 @@ def run(*args, check=True, timeout=60):
         raise Fail(f"command failed ({result.returncode}): {' '.join(args)}: "
                    f'{result.stderr.strip()[:500]}')
     return result.stdout.strip()
+
+
+def say(line, stream=None):
+    """Print a result line; outside UNLOCKED modes also log it to syslog."""
+    print(line, file=stream or sys.stdout, flush=True)
+    if not SYSLOG or MODE in UNLOCKED or not shutil.which('logger'):
+        return
+    priority = 'user.err' if line.startswith('FAIL') else 'user.notice'
+    try:
+        subprocess.run(['logger', '-t', 'staged-change', '-p', priority,
+                        f'{ROOT.name} {MODE}: {line}'],
+                       check=False, capture_output=True, timeout=10)
+    except (OSError, subprocess.TimeoutExpired):
+        pass  # best effort: a missing syslog must not fail a rollback
 
 
 def systemctl(*args, check=False):
@@ -396,8 +425,56 @@ def check():
     if problems:
         raise Fail('; '.join(problems))
     validated = sum(1 for spec in FILES.values() if spec.get('validate'))
-    print(f'PASS preflight: {len(FILES)} files match their reviewed base, '
-          f'{validated} validated, {len(UNITS)} units active')
+    say(f'PASS preflight: {len(FILES)} files match their reviewed base, '
+        f'{validated} validated, {len(UNITS)} units active')
+
+
+def content_diff(live, old, new, secret):
+    """Unified diff lines from the live content (None: absent) to the staged."""
+    if secret:
+        return [f'{live}: content differs (secret: not shown)']
+    source = live if old is not None else '/dev/null'
+    if b'\0' in (old or b'') + new:
+        return [f'Binary files {source} and {live} (staged) differ']
+    lines = []
+    for line in difflib.unified_diff(
+            (old or b'').decode(errors='replace').splitlines(keepends=True),
+            new.decode(errors='replace').splitlines(keepends=True), source, live + ' (staged)'):
+        lines.append(line[:-1] if line.endswith('\n')
+                     else line + '\n\\ No newline at end of file')
+    return lines
+
+
+def diff():
+    """What --apply would change in each file, as the file is now."""
+    problems, differ = [], 0
+    for live, spec in FILES.items():
+        staged = ROOT / spec['src']
+        if not staged.is_file():
+            problems.append('staged file missing: ' + spec['src'])
+            continue
+        want = {'mode': f"{spec['mode']:04o}", 'owner': spec['owner'], 'group': spec['group']}
+        old = have = None
+        try:
+            if Path(live).exists():
+                old, have = Path(live).read_bytes(), stat_of(live)
+        except PermissionError:
+            problems.append('unreadable without root: ' + live)
+            continue
+        new = staged.read_bytes()
+        if have is None:
+            lines = [f"{live}: new file, mode {want['mode']} {want['owner']}:{want['group']}"]
+        else:
+            lines = [f'{live}: {key} {have[key]} -> {want[key]}'
+                     for key in ('mode', 'owner', 'group') if have[key] != want[key]]
+        if old != new:
+            lines += content_diff(live, old, new, spec.get('secret'))
+        if lines:
+            differ += 1
+            print('\n'.join(lines))
+    if problems:
+        raise Fail('; '.join(problems))
+    say(f'PASS diff: {differ} of {len(FILES)} files differ')
 
 
 def verify():
@@ -415,7 +492,7 @@ def verify():
     save('verified.json', {'at': now(), 'transaction': str(ROOT), 'target': what,
                            'files': {live: stat_of(live) for live in FILES},
                            'units_active': UNITS, 'invariants_unchanged': True})
-    print(f'PASS {what}; {len(FILES)} files match staged, invariants unchanged')
+    say(f'PASS {what}; {len(FILES)} files match staged, invariants unchanged')
 
 
 def apply():
@@ -464,11 +541,46 @@ def apply():
             run(*command)
         verify()
     except BaseException as exc:
-        print(f'FAIL apply: {exc}; rolling back now', file=sys.stderr)
+        say(f'FAIL apply: {exc}; rolling back now', sys.stderr)
         rollback()
         raise
-    print(f"Applied at {now()}; automatic rollback at {timer['rollback_at']} "
-          f"({ROLLBACK_AFTER}s after arming) unless accepted ({timer['timer']}.timer)")
+    say(f"Applied at {now()}; automatic rollback at {timer['rollback_at']} "
+        f"({ROLLBACK_AFTER}s after arming) unless accepted ({timer['timer']}.timer)")
+
+
+# Run by the detached unit: the apply's output and, once it ends, its exit
+# status, renamed into place so that the follower never reads half of it.
+DETACHED = '"$0" "$1" --apply >>"$2" 2>&1; echo $? >"$3.tmp" && mv -f "$3.tmp" "$3"'
+
+
+def apply_detached():
+    log, result = ROOT / 'apply.log', ROOT / 'apply.exit'
+    if (ROOT / 'before.json').exists():
+        raise Fail('transaction already used (before.json exists): stage a new one')
+    try:  # claims the transaction: a second follower stops here
+        os.close(os.open(log, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
+    except FileExistsError:
+        raise Fail(f'apply already started: see {log} and --status') from None
+    unit = ROOT.name + '-apply'
+    try:
+        run('systemd-run', *MANAGER, '--unit=' + unit, '--collect', '--quiet', '/bin/sh', '-c',
+            DETACHED, sys.executable, str(ROOT / SCRIPT), str(log), str(result))
+    except BaseException:
+        log.unlink()
+        raise
+    print(f'Apply detached as {unit}.service; output in {log}', flush=True)
+    try:
+        while not result.exists():
+            if systemctl('is-active', unit + '.service') != 'active' and not result.exists():
+                raise Fail(f'apply ended without a result: see {log} and --status')
+            time.sleep(1)
+    except KeyboardInterrupt:
+        print(f'FAIL apply-detached: stopped following; the apply goes on in {unit}.service, '
+              f'output in {log}')
+        return 130
+    sys.stdout.write(log.read_text())
+    code = result.read_text().strip()
+    return int(code) if code.isdigit() else 1
 
 
 def extend(seconds=None):
@@ -490,8 +602,8 @@ def extend(seconds=None):
     if timer_active(old['timer']):
         raise Fail(f"previous timer still active: {old['timer']}.timer still rolls back "
                    f"at {old.get('rollback_at', 'its original time')}")
-    print(f"PASS extended: automatic rollback at {new['rollback_at']} unless accepted "
-          f"({new['timer']}.timer)")
+    say(f"PASS extended: automatic rollback at {new['rollback_at']} unless accepted "
+        f"({new['timer']}.timer)")
 
 
 def accept(by='user'):
@@ -502,7 +614,7 @@ def accept(by='user'):
     save('ACCEPTED.json', {'at': now(), 'transaction': str(ROOT), 'by': by})
     disarm()
     boot_remove()
-    print('PASS accepted; timed rollback cancelled')
+    say('PASS accepted; timed rollback cancelled')
 
 
 def rollback():
@@ -512,7 +624,7 @@ def rollback():
     if (ROOT / 'ROLLED_BACK.json').exists():
         disarm()
         boot_remove()
-        print('PASS already rolled back')
+        say('PASS already rolled back')
         return
     before = load('before.json')
     disarm()  # a manual rollback must not race the timer
@@ -545,7 +657,7 @@ def rollback():
     boot_remove()
     if diff:
         raise Fail('files restored, but invariants differ from before: ' + ', '.join(diff))
-    print('PASS rolled back; original files restored, invariants match')
+    say('PASS rolled back; original files restored, invariants match')
 
 
 def settled():
@@ -556,7 +668,7 @@ def settled():
 def expire():
     if settled():
         boot_remove()
-        print(f'PASS expired: nothing to do, {settled()} exists')
+        say(f'PASS expired: nothing to do, {settled()} exists')
         return
     if ON_EXPIRY != 'verify':
         rollback()
@@ -564,7 +676,7 @@ def expire():
     try:
         accept(by='expiry')
     except Fail as exc:
-        print(f'FAIL expire: verify failed: {exc}; rolling back now', file=sys.stderr)
+        say(f'FAIL expire: verify failed: {exc}; rolling back now', sys.stderr)
         rollback()
         raise Fail(f'verify failed at expiry, rolled back: {exc}') from exc
 
@@ -575,18 +687,18 @@ def boot():
     before = load('before.json')
     if settled():
         boot_remove()
-        print(f'PASS boot: nothing pending, {settled()} exists; boot hook removed')
+        say(f'PASS boot: nothing pending, {settled()} exists; boot hook removed')
         return
     rearmed = (ROOT / 'boot.json').exists()
     last = load('boot.json')['boot_id'] if rearmed else before.get('boot_id')
     if last == boot_id():
-        print('PASS boot: no reboot since the window was armed')
+        say('PASS boot: no reboot since the window was armed')
         return
     if ON_BOOT == 'rearm' and not rearmed:
         save('boot.json', {'at': now(), 'boot_id': boot_id()})
         timer = arm(ROLLBACK_AFTER, timer_state()['generation'] + 1)
-        print(f"PASS boot: re-armed after reboot; automatic rollback at {timer['rollback_at']} "
-              f"unless accepted ({timer['timer']}.timer)")
+        say(f"PASS boot: re-armed after reboot; automatic rollback at {timer['rollback_at']} "
+            f"unless accepted ({timer['timer']}.timer)")
         return
     rollback()
 
@@ -599,12 +711,12 @@ def status():
     state = {'transaction': str(ROOT), 'markers': markers, 'timer_active': active,
              'rollback_at': timer.get('rollback_at') if active else None,
              'boot_hook': os.path.lexists(boot_paths()[1])}
-    print('PASS status: ' + json.dumps(state))
+    say('PASS status: ' + json.dumps(state))
 
 
-MODES = {'--check': check, '--apply': apply, '--verify': verify, '--extend': extend,
-         '--accept': accept, '--rollback': rollback, '--status': status, '--expire': expire,
-         '--boot': boot}
+MODES = {'--check': check, '--diff': diff, '--apply': apply, '--apply-detached': apply_detached,
+         '--verify': verify, '--extend': extend, '--accept': accept, '--rollback': rollback,
+         '--status': status, '--expire': expire, '--boot': boot}
 
 
 def guard(mode):
@@ -618,7 +730,7 @@ def guard(mode):
         raise Fail('ON_BOOT must be rollback, rearm or off')
     if SCOPE == 'user' and os.geteuid() == 0:
         raise Fail("user scope runs as the files' owner, not root")
-    if mode == '--check':
+    if mode in ('--check', '--diff'):
         return
     if SCOPE == 'system' and REQUIRE_ROOT and os.geteuid() != 0:
         raise Fail('run as root')
@@ -627,26 +739,26 @@ def guard(mode):
 
 
 def main(argv):
+    global MODE  # noqa: PLW0603 - say() names the mode in syslog
     if len(argv) < 2 or argv[1] not in MODES or len(argv) > (3 if argv[1] == '--extend' else 2):
         print(__doc__, file=sys.stderr)
         return 2
+    MODE = argv[1]
     os.umask(0o077)
     try:
-        guard(argv[1])
-        if argv[1] not in ('--check', '--status'):
+        guard(MODE)
+        if MODE not in UNLOCKED:
             # Serializes modes: a timer-fired rollback waits for a running
             # --accept, then sees ACCEPTED.json and refuses.
             lock = os.open(ROOT, os.O_RDONLY)
             fcntl.flock(lock, fcntl.LOCK_EX)
-        MODES[argv[1]](*argv[2:])
+        return MODES[MODE](*argv[2:]) or 0
     except Fail as exc:
-        print(f'FAIL {argv[1][2:]}: {exc}')
-        return 1
+        say(f'FAIL {MODE[2:]}: {exc}')
     except Exception as exc:  # noqa: BLE001 - every mode must end on a FAIL line
         traceback.print_exc()
-        print(f'FAIL {argv[1][2:]}: {type(exc).__name__}: {exc}')
-        return 1
-    return 0
+        say(f'FAIL {MODE[2:]}: {type(exc).__name__}: {exc}')
+    return 1
 
 
 if __name__ == '__main__':

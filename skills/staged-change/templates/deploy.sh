@@ -12,7 +12,13 @@
 #
 #   --check     read-only preflight (drift, validators, health); also from the
 #               staging directory, without root
+#   --diff      read-only: what --apply would change in each file; like --check,
+#               from the staging directory too
 #   --apply     save originals, arm the timed rollback, install, reload, verify
+#   --apply-detached
+#               run --apply where a lost session cannot stop it (a transient
+#               unit, or a hangup-proof background shell); wait for it and
+#               print its output (apply.log, apply.exit)
 #   --verify    re-run the checks and rewrite verified.json
 #   --extend [SECONDS]
 #               re-arm the timed rollback SECONDS (default ROLLBACK_AFTER) from
@@ -22,6 +28,9 @@
 #   --status    read-only: markers, timer state and rollback time
 #   --expire    run by the timer: ON_EXPIRY decides between rollback and accept
 #   --boot      run at boot while the change is pending: ON_BOOT decides
+#
+# Every mode ends on one PASS or FAIL line (--apply: Applied); FAIL exits 1.
+# The modes that change state also send these lines to syslog (SYSLOG).
 #
 # shellcheck disable=SC2329 # modes are dispatched by name: "${MODE#--}"
 # shellcheck disable=SC2015 # "a && b || err ...": any failed step reports
@@ -37,6 +46,9 @@ SCOPE=system
 BACKUP_BASE=/root/.backups
 REQUIRE_ROOT=1               # system scope; user scope refuses root
 ROLLBACK_AFTER=600           # seconds until the automatic rollback
+# Result lines of the changing modes go to syslog through `logger`, tagged
+# staged-change: `logread -e staged-change`, `journalctl -t staged-change`.
+SYSLOG=1
 # When the timer fires unaccepted: rollback, or verify (accept if --verify
 # passes, roll back if not). verify needs probes(); it cannot see a change
 # that cuts remote access while the host still looks healthy to itself, so it
@@ -62,6 +74,7 @@ STAGE_OUT=                   # e.g. /home/<user>/<name>-stage/out
 #   /etc/ssh/sshd_config sshd_config 0644 root root 0123456789ab sshd -t -f %s
 FILES='
 '
+SECRET_FILES=''              # live paths whose content --diff does not print
 UNITS=''                     # must be active before and after (waited for)
 PROTECTED_PATHS=''           # other files that must keep content, mode, owner
 PROTECTED_UNITS=''           # units that must not restart
@@ -119,10 +132,23 @@ ARG=${2:-}
 ERR=
 SUP=
 ME=
+NL='
+'
 
 err() {
     ERR=$*
     return 1
+}
+
+# Prints a result line; the modes that take the lock also log it to syslog.
+say() {
+    printf '%s\n' "$1"
+    [ "$SYSLOG" = 1 ] || return 0
+    case $MODE in --check | --diff | --status | --apply-detached) return 0 ;; esac
+    command -v logger >/dev/null 2>&1 || return 0
+    case $1 in FAIL*) _pri=user.err ;; *) _pri=user.notice ;; esac
+    # Best effort: a missing syslog must not fail a rollback.
+    logger -t staged-change -p "$_pri" "$(basename "$ROOT") $MODE: $1" 2>/dev/null || true
 }
 
 # systemctl and systemd-run against the scope's manager.
@@ -280,17 +306,23 @@ timer_rec() {
     [ ! -f "$ROOT/timer.id" ] || read -r TIMER_ID TIMER_GEN TIMER_AT <"$ROOT/timer.id"
 }
 
+# True while PID $1 is the background shell started as `sh -c ... $2 ... $SCRIPT`
+# (a zombie has an empty cmdline).
+running_as() { # pid tag
+    case $1 in '' | *[!0-9]*) return 1 ;; esac
+    [ -r "/proc/$1/cmdline" ] || return 1
+    case $(tr '\000' ' ' <"/proc/$1/cmdline") in
+        *"$2 "*"$SCRIPT "*) return 0 ;;
+    esac
+    return 1
+}
+
 timer_active() { # [id]
     if [ $# -eq 0 ]; then timer_rec; set -- "$TIMER_ID"; fi
     if [ "$SUP" = systemd ]; then
         [ "$(sctl is-active "$1.timer" 2>/dev/null)" = active ]
     else
-        case $1 in '' | *[!0-9]*) return 1 ;; esac
-        [ -r "/proc/$1/cmdline" ] || return 1
-        case $(tr '\000' ' ' <"/proc/$1/cmdline") in
-            *"rollback-timer "*" $SCRIPT "*) return 0 ;;
-        esac
-        return 1
+        running_as "$1" rollback-timer
     fi
 }
 
@@ -472,7 +504,47 @@ check() {
     [ -z "$PROBLEMS" ] || { err "$PROBLEMS"; return; }
     _nunits=0
     for _u in $UNITS; do _nunits=$((_nunits + 1)); done
-    echo "PASS preflight: $(count_files) files match their reviewed base, $VALIDATED validated, $_nunits units active"
+    say "PASS preflight: $(count_files) files match their reviewed base, $VALIDATED validated, $_nunits units active"
+}
+
+diff_file() { # live src mode owner group base validator
+    [ -f "$ROOT/$2" ] || { problem "staged file missing: $2"; return 0; }
+    _from=$1 _lines=
+    if [ -e "$1" ]; then
+        _st=$(statof "$1" 2>/dev/null) || { problem "unreadable without root: $1"; return 0; }
+        # shellcheck disable=SC2086 # split "sha256 mode owner group"
+        set -- "$@" $_st
+        _osha=$8
+        [ "$9" = "$3" ] || _lines="$_lines$1: mode $9 -> $3$NL"
+        [ "${10}" = "$4" ] || _lines="$_lines$1: owner ${10} -> $4$NL"
+        [ "${11}" = "$5" ] || _lines="$_lines$1: group ${11} -> $5$NL"
+    else
+        _from=/dev/null _osha=
+        _lines="$1: new file, mode $3 $4:$5$NL"
+    fi
+    if [ "$(sha "$ROOT/$2")" != "$_osha" ]; then
+        case " $SECRET_FILES " in
+            *" $1 "*) _lines="$_lines$1: content differs (secret: not shown)$NL" ;;
+            *)
+                command -v diff >/dev/null 2>&1 || { problem "diff not installed: cannot show $1"; return 0; }
+                _out=$(diff -u -L "$_from" -L "$1 (staged)" "$_from" "$ROOT/$2")
+                [ $? -le 1 ] || { problem "diff failed: $1"; return 0; }
+                _lines="$_lines$_out$NL"
+                ;;
+        esac
+    fi
+    [ -n "$_lines" ] || return 0
+    DIFFER=$((DIFFER + 1))
+    printf '%s' "$_lines"
+}
+
+# --diff: what --apply would change in each file, as the file is now.
+show_diff() {
+    PROBLEMS=
+    DIFFER=0
+    each_file diff_file
+    [ -z "$PROBLEMS" ] || { err "$PROBLEMS"; return; }
+    say "PASS diff: $DIFFER of $(count_files) files differ"
 }
 
 ver_file() { # live src mode owner group base validator
@@ -490,7 +562,7 @@ verify() {
     [ -z "$_diff" ] || { err "invariants changed: $_diff"; return; }
     _what=$(check_target) || { err "${_what:-check_target failed}"; return; }
     save verified.json "{\"at\": $(js "$(now)"), \"transaction\": $(js "$ROOT"), \"target\": $(js "$_what"), \"files\": {$FILES_JSON}, \"invariants_unchanged\": true}" || return
-    echo "PASS $_what; $(count_files) files match staged, invariants unchanged"
+    say "PASS $_what; $(count_files) files match staged, invariants unchanged"
 }
 
 save_previous() { # live src mode owner group base validator
@@ -564,13 +636,54 @@ apply() {
     fi
     if ! install_all; then
         _e=$ERR
-        echo "FAIL apply: $_e; rolling back now" >&2
+        say "FAIL apply: $_e; rolling back now" >&2
         rollback || return
         err "$_e"
         return
     fi
     timer_rec
-    echo "Applied at $(now); automatic rollback at $TIMER_AT (${ROLLBACK_AFTER}s after arming) unless accepted ($TIMER_ID)"
+    say "Applied at $(now); automatic rollback at $TIMER_AT (${ROLLBACK_AFTER}s after arming) unless accepted ($TIMER_ID)"
+}
+
+# --apply-detached: run --apply where a lost session cannot stop it, wait for
+# it, and end with its output and exit status. The detached shell writes
+# apply.exit last, renamed into place so that it is never read half-written.
+apply_detached() {
+    [ ! -e "$ROOT/before.json" ] || { err 'transaction already used (before.json exists): stage a new one'; return; }
+    # noclobber: the first follower creates apply.log, a second one stops here.
+    (set -C && : >"$ROOT/apply.log") 2>/dev/null ||
+        { err "apply already started: see $ROOT/apply.log and --status"; return; }
+    _unit=$(basename "$ROOT")-apply
+    # shellcheck disable=SC2016 # expanded by the detached shell
+    _run='sh "$1" --apply >>"$2" 2>&1; echo $? >"$3.tmp" && mv -f "$3.tmp" "$3"'
+    if [ "$SUP" = systemd ]; then
+        _out=$(srun --unit="$_unit" --collect --quiet /bin/sh -c "$_run" detached-apply \
+            "$SCRIPT" "$ROOT/apply.log" "$ROOT/apply.exit" 2>&1) ||
+            { rm -f "$ROOT/apply.log"; err "command failed: systemd-run: $_out"; return; }
+        _shown=$_unit.service
+    else
+        # As for the sleep timer: SIGHUP ignored, the flock's fd 9 closed.
+        sh -c "trap '' HUP; $_run" detached-apply "$SCRIPT" "$ROOT/apply.log" "$ROOT/apply.exit" \
+            </dev/null >/dev/null 2>&1 9<&- &
+        _unit=$! _shown="PID $!"
+    fi
+    echo "Apply detached as $_shown; output in $ROOT/apply.log"
+    until [ -e "$ROOT/apply.exit" ]; do
+        if [ "$SUP" = systemd ]; then
+            [ "$(sctl is-active "$_unit.service" 2>/dev/null)" = active ] && _alive=1 || _alive=
+        else
+            running_as "$_unit" detached-apply && _alive=1 || _alive=
+        fi
+        if [ -z "$_alive" ] && [ ! -e "$ROOT/apply.exit" ]; then
+            err "apply ended without a result: see $ROOT/apply.log and --status"
+            return
+        fi
+        sleep 1
+    done
+    cat "$ROOT/apply.log"
+    _code=$(cat "$ROOT/apply.exit")
+    case $_code in '' | *[!0-9]*) _code=1 ;; esac
+    exit "$_code"
 }
 
 extend() {
@@ -590,7 +703,7 @@ extend() {
     disarm "$_old" ||
         { err "previous timer still active: $_old still rolls back at ${_old_at:-its original time}"; return; }
     timer_rec
-    echo "PASS extended: automatic rollback at $TIMER_AT unless accepted ($TIMER_ID)"
+    say "PASS extended: automatic rollback at $TIMER_AT unless accepted ($TIMER_ID)"
 }
 
 accept() { # [by: user (default) or expiry]
@@ -600,7 +713,7 @@ accept() { # [by: user (default) or expiry]
     save ACCEPTED.json "{\"at\": $(js "$(now)"), \"transaction\": $(js "$ROOT"), \"by\": $(js "${1:-user}")}" || return
     disarm || return
     boot_remove || return
-    echo 'PASS accepted; timed rollback cancelled'
+    say 'PASS accepted; timed rollback cancelled'
 }
 
 prev_of() { # live -> P_SHA (- when absent) P_MODE P_OWNER P_GROUP P_COPY
@@ -636,7 +749,7 @@ rollback() {
     if [ -e "$ROOT/ROLLED_BACK.json" ]; then
         disarm || return
         boot_remove || return
-        echo 'PASS already rolled back'
+        say 'PASS already rolled back'
         return 0
     fi
     [ -f "$ROOT/before.json" ] || { err 'before.json missing: this transaction was never applied'; return; }
@@ -655,7 +768,7 @@ rollback() {
     save ROLLED_BACK.json "{\"at\": $(js "$(now)"), \"files_restored\": true, \"invariants_differ\": [$_list]}" || return
     boot_remove || return
     [ -z "$_diff" ] || { err "files restored, but invariants differ from before: $_diff"; return; }
-    echo 'PASS rolled back; original files restored, invariants match'
+    say 'PASS rolled back; original files restored, invariants match'
 }
 
 settled() { # prints the marker that ended the transaction
@@ -668,13 +781,13 @@ settled() { # prints the marker that ended the transaction
 expire() {
     if _s=$(settled); then
         boot_remove || return
-        echo "PASS expired: nothing to do, $_s exists"
+        say "PASS expired: nothing to do, $_s exists"
         return 0
     fi
     [ "$ON_EXPIRY" = verify ] || { rollback; return; }
     accept expiry && return 0
     _e=$ERR
-    echo "FAIL expire: verify failed: $_e; rolling back now" >&2
+    say "FAIL expire: verify failed: $_e; rolling back now" >&2
     rollback || return
     err "verify failed at expiry, rolled back: $_e"
 }
@@ -684,12 +797,12 @@ boot() {
     [ -f "$ROOT/before.json" ] || { err 'before.json missing: this transaction was never applied'; return; }
     if _s=$(settled); then
         boot_remove || return
-        echo "PASS boot: nothing pending, $_s exists; boot hook removed"
+        say "PASS boot: nothing pending, $_s exists; boot hook removed"
         return 0
     fi
     _last=$(cat "$ROOT/boot_id.rearmed" 2>/dev/null || cat "$ROOT/boot_id" 2>/dev/null)
     if [ "$_last" = "$(boot_id)" ]; then
-        echo 'PASS boot: no reboot since the window was armed'
+        say 'PASS boot: no reboot since the window was armed'
         return 0
     fi
     if [ "$ON_BOOT" = rearm ] && [ ! -e "$ROOT/boot.json" ]; then
@@ -698,7 +811,7 @@ boot() {
         timer_rec
         arm "$ROLLBACK_AFTER" $((TIMER_GEN + 1)) || return
         timer_rec
-        echo "PASS boot: re-armed after reboot; automatic rollback at $TIMER_AT unless accepted ($TIMER_ID)"
+        say "PASS boot: re-armed after reboot; automatic rollback at $TIMER_AT unless accepted ($TIMER_ID)"
         return 0
     fi
     rollback
@@ -715,7 +828,7 @@ status() {
     _hook=false
     boot_paths
     if [ -L "$BOOT_LINK" ]; then _hook=true; fi
-    echo "PASS status: {\"transaction\": $(js "$ROOT"), \"markers\": [$_markers], \"timer_active\": $_active, \"rollback_at\": $_at, \"boot_hook\": $_hook}"
+    say "PASS status: {\"transaction\": $(js "$ROOT"), \"markers\": [$_markers], \"timer_active\": $_active, \"rollback_at\": $_at, \"boot_hook\": $_hook}"
 }
 
 guard() {
@@ -733,7 +846,7 @@ guard() {
     esac
     case $ON_EXPIRY in rollback | verify) ;; *) err 'ON_EXPIRY must be rollback or verify'; return ;; esac
     case $ON_BOOT in rollback | rearm | off) ;; *) err 'ON_BOOT must be rollback, rearm or off'; return ;; esac
-    [ "$MODE" != --check ] || return 0
+    case $MODE in --check | --diff) return 0 ;; esac
     [ "$SCOPE" != system ] || [ "$REQUIRE_ROOT" != 1 ] || [ "$(id -u)" = 0 ] || { err 'run as root'; return; }
     case $ROOT/ in
         "$BACKUP_BASE"/?*) ;;
@@ -746,15 +859,20 @@ guard() {
 }
 
 case $MODE:$# in
-    --check:1 | --apply:1 | --verify:1 | --accept:1 | --rollback:1 | --status:1 | --expire:1 | --boot:1 | --extend:[12]) ;;
+    --check:1 | --apply:1 | --verify:1 | --accept:1 | --rollback:1 | --status:1 | --expire:1 | --boot:1 | --extend:[12]) FN=${MODE#--} ;;
+    --diff:1) FN=show_diff ;;
+    --apply-detached:1) FN=apply_detached ;;
     *)
         sed -n '2,/^set -u/p' "$0" | sed '$d; s/^# \{0,1\}//' >&2
         exit 2
         ;;
 esac
 umask 077
-if guard && { [ "$MODE" = --check ] || [ "$MODE" = --status ] || lock; } && "${MODE#--}"; then
+# The read-only modes and the --apply-detached follower take no lock: the
+# detached --apply takes it.
+case $MODE in --check | --diff | --status | --apply-detached) NOLOCK=1 ;; *) NOLOCK= ;; esac
+if guard && { [ -n "$NOLOCK" ] || lock; } && "$FN"; then
     exit 0
 fi
-echo "FAIL ${MODE#--}: $ERR"
+say "FAIL ${MODE#--}: $ERR"
 exit 1

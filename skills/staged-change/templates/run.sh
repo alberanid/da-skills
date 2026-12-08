@@ -15,7 +15,10 @@ for f in "$SCRIPT" '<staged file>'; do
     cp "$S/$f" "$T/$f"
     chmod 600 "$T/$f"
 done
+# Detached: a session that drops mid-apply (an sshd or firewall change) does
+# not stop it. The output arrives when the apply ends; if the session is gone
+# by then, it is in $T/apply.log.
 case $SCRIPT in
-    *.py) exec python3 "$T/$SCRIPT" --apply ;;
-    *) exec sh "$T/$SCRIPT" --apply ;;
+    *.py) exec python3 "$T/$SCRIPT" --apply-detached ;;
+    *) exec sh "$T/$SCRIPT" --apply-detached ;;
 esac

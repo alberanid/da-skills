@@ -35,6 +35,7 @@ BUSYBOX = shutil.which('busybox')
 # trimmed build (OpenWrt, Ubuntu's busybox without nohup) fails here first.
 APPLETS = ('basename cat chmod chown cp cut date dirname grep head id ln mkdir mktemp mv pidof '
            'rm rmdir sed sh sha256sum sleep sort stat tr uname').split()
+OPTIONAL_APPLETS = ['diff']  # --diff only; logger (syslog) is stubbed
 
 STUB_SYSTEMCTL = r'''#!/bin/sh
 echo "systemctl $*" >>"$STUB_STATE/calls"
@@ -62,9 +63,17 @@ STUB_SYSTEMD_RUN = r'''#!/bin/sh
 echo "systemd-run $*" >>"$STUB_STATE/calls"
 [ "$1" != --user ] || shift
 [ ! -e "$STUB_STATE/fail-run" ] || { echo 'Unit already exists' >&2; exit 1; }
+unit=${1#--unit=}
+case $unit in
+*-apply) # a transient service: run its command in the background
+    shift
+    while [ $# -gt 0 ]; do case $1 in --*) shift ;; *) break ;; esac; done
+    [ -e "$STUB_STATE/lose-apply" ] || "$@" </dev/null >/dev/null 2>&1 &
+    exit 0 ;;
+esac
 [ -e "$STUB_STATE/live-at-arming" ] || [ ! -e "$STUB_WATCH" ] ||
     cp "$STUB_WATCH" "$STUB_STATE/live-at-arming"
-: >"$STUB_STATE/armed-${1#--unit=}"
+: >"$STUB_STATE/armed-$unit"
 '''
 
 STUB_CHECKCONF = r'''#!/bin/sh
@@ -77,6 +86,11 @@ exit 0
 STUB_LOGINCTL = r'''#!/bin/sh
 echo "loginctl $*" >>"$STUB_STATE/calls"
 if [ -e "$STUB_STATE/no-linger" ]; then echo no; else echo yes; fi
+'''
+
+STUB_LOGGER = r'''#!/bin/sh
+[ "$1 $3" = '-t -p' ] || { echo "logger: unexpected arguments: $*" >&2; exit 1; }
+echo "$2 $4 $5" >>"$STUB_STATE/syslog"
 '''
 
 
@@ -111,6 +125,8 @@ class PythonVariant(Variant):
                            'base': base}
             if validate:
                 files[live]['validate'] = validate[0]
+            if live in cfg['secret_files']:
+                files[live]['secret'] = True
         probe = cfg.get('probe_file')
         target = ("    raise Fail('service answers 503')" if cfg.get('target_fails')
                   else "    return 'staged files installed'")
@@ -120,6 +136,7 @@ class PythonVariant(Variant):
             f"BACKUP_BASE = Path({cfg['backup_base']!r})",
             f"REQUIRE_ROOT = {cfg['require_root']!r}",
             f"ROLLBACK_AFTER = {cfg['rollback_after']!r}",
+            f"SYSLOG = {cfg['syslog']!r}",
             f"ON_EXPIRY = {cfg['on_expiry']!r}",
             f"ON_BOOT = {cfg['on_boot']!r}",
             f"BOOT_UNIT_DIR = {cfg['boot_unit_dir']!r}",
@@ -165,12 +182,14 @@ class ShVariant(Variant):
             f"BACKUP_BASE={q(cfg['backup_base'])}",
             f"REQUIRE_ROOT={1 if cfg['require_root'] else 0}",
             f"ROLLBACK_AFTER={cfg['rollback_after']}",
+            f"SYSLOG={1 if cfg['syslog'] else 0}",
             f"ON_EXPIRY={q(cfg['on_expiry'])}",
             f"ON_BOOT={q(cfg['on_boot'])}",
             f"BOOT_UNIT_DIR={q(cfg['boot_unit_dir'])}",
             f"SUPERVISOR={cfg.get('supervisor', 'systemd')}",
             f"STAGE_OUT={q(cfg['stage_out'] or '')}",
             f"FILES={q(chr(10) + lines + chr(10))}",
+            f"SECRET_FILES={q(' '.join(cfg['secret_files']))}",
             f"UNITS={q(' '.join(cfg['units']))}",
             f"PROTECTED_PATHS={q(' '.join(cfg['protected_paths']))}",
             f"PROTECTED_UNITS={q(' '.join(cfg['protected_units']))}",
@@ -217,7 +236,8 @@ class Shared:
             self.bin = base / 'bin'
             self.bin.mkdir()
             for name, body in [('systemctl', STUB_SYSTEMCTL), ('systemd-run', STUB_SYSTEMD_RUN),
-                               ('checkconf', STUB_CHECKCONF), ('loginctl', STUB_LOGINCTL)]:
+                               ('checkconf', STUB_CHECKCONF), ('loginctl', STUB_LOGINCTL),
+                               ('logger', STUB_LOGGER)]:
                 (self.bin / name).write_text(body)
                 (self.bin / name).chmod(0o755)
             if isinstance(self.variant, BusyBoxVariant):
@@ -228,13 +248,17 @@ class Shared:
                 missing = sorted(set(APPLETS) - set(built))
                 if missing:
                     self.fail(f'this busybox lacks applets deploy.sh needs: {missing}')
-                for applet in APPLETS:
+                missing = sorted(set(OPTIONAL_APPLETS) - set(built))
+                if missing:
+                    self.fail(f'this busybox lacks applets the --diff tests need: {missing}')
+                for applet in APPLETS + OPTIONAL_APPLETS:
                     (bbdir / applet).symlink_to(str(BUSYBOX))
                 self.variant.bbdir = str(bbdir)
             self.cfg = {
                 'host': HOST, 'scope': 'system', 'owner': OWNER,
                 'backup_base': str(self.backups), 'require_root': False,
-                'rollback_after': 600, 'stage_out': None, 'on_expiry': 'rollback',
+                'rollback_after': 600, 'stage_out': None, 'on_expiry': 'rollback', 'syslog': True,
+                'secret_files': [],
                 'on_boot': 'rollback', 'boot_unit_dir': str(base / 'units'),
                 'files': [(str(self.live), 'app.conf', 0o644, self.sha(self.live)[:16]),
                           (str(self.dropin), 'unit.conf', 0o644, '')],
@@ -266,15 +290,17 @@ class Shared:
             (where / 'unit.conf').write_bytes(b'[Service]\n')
             return script
 
+        def env(self):
+            return dict(os.environ, STUB_STATE=str(self.state), STUB_WATCH=str(self.live),
+                        PATH=os.pathsep.join([str(self.bin), *self.variant.path_dirs()]))
+
         def run_mode(self, mode, *args, where=None):
             where = where or self.root
             script = where / self.variant.TEMPLATE
             if not script.exists():
                 self.stage(where)
-            env = dict(os.environ, STUB_STATE=str(self.state), STUB_WATCH=str(self.live),
-                       PATH=os.pathsep.join([str(self.bin), *self.variant.path_dirs()]))
             result = subprocess.run([*self.variant.command(script, mode), *args],
-                                    capture_output=True, text=True, env=env, timeout=120,
+                                    capture_output=True, text=True, env=self.env(), timeout=120,
                                     check=False)
             return result.returncode, result.stdout, result.stderr
 
@@ -593,6 +619,9 @@ class Shared:
             self.ok('--apply')
             self.assertIn('PASS rolled back', self.ok('--expire'))
             self.assertEqual(self.live.read_bytes(), b'old\n')
+            self.assertEqual(self.syslog()[-1],
+                             f'staged-change user.notice {self.root.name} --expire: '
+                             'PASS rolled back; original files restored, invariants match')
 
         def test_expiry_verify_accepts_a_healthy_change(self):
             self.with_probe()
@@ -767,6 +796,122 @@ class Shared:
             self.cfg['scope'] = 'host'
             self.fails('--status', 'SCOPE must be system or user')
 
+        # --- syslog --------------------------------------------------------------
+
+        def syslog(self):
+            path = self.state / 'syslog'
+            return path.read_text().splitlines() if path.exists() else []
+
+        def test_changing_modes_log_their_result_lines(self):
+            self.ok('--check')
+            self.ok('--diff')
+            self.ok('--apply')
+            self.ok('--status')
+            self.ok('--accept')
+            log = self.syslog()
+            tx = self.root.name
+            self.assertEqual([line.split(': ', 1)[0] for line in log],
+                             [f'staged-change user.notice {tx} --apply'] * 2
+                             + [f'staged-change user.notice {tx} --accept'] * 2)
+            self.assertTrue(log[1].split(': ', 1)[1].startswith('Applied at '), log)
+            self.assertEqual(log[3].split(': ', 1)[1], 'PASS accepted; timed rollback cancelled')
+
+        def test_failures_log_as_errors(self):
+            self.cfg['target_fails'] = True
+            self.fails('--apply', 'service answers 503')
+            tx = self.root.name
+            log = self.syslog()
+            self.assertEqual(log[0], f'staged-change user.err {tx} --apply: FAIL apply: '
+                                     'service answers 503; rolling back now')
+            self.assertIn(f'staged-change user.notice {tx} --apply: PASS rolled back', log[1])
+            self.assertEqual(log[-1], f'staged-change user.err {tx} --apply: FAIL apply: '
+                                      'service answers 503')
+
+        def test_syslog_off(self):
+            self.cfg['syslog'] = False
+            self.ok('--apply')
+            self.ok('--accept')
+            self.assertEqual(self.syslog(), [])
+
+        # --- diff ----------------------------------------------------------------
+
+        def test_diff_shows_what_apply_would_change(self):
+            live, dropin = self.live, self.dropin
+            self.assertEqual(self.ok('--diff'), '\n'.join([
+                f'{live}: mode 0640 -> 0644',
+                f'--- {live}', f'+++ {live} (staged)', '@@ -1 +1 @@', '-old', '+new',
+                f'{dropin}: new file, mode 0644 {OWNER}:{GROUP}',
+                '--- /dev/null', f'+++ {dropin} (staged)', '@@ -0,0 +1 @@', '+[Service]',
+                'PASS diff: 2 of 2 files differ', '']))
+            self.assertEqual(self.live.read_bytes(), b'old\n')
+            self.assertEqual(self.calls(), [])
+            self.ok('--apply')
+            self.assertEqual(self.ok('--diff'), 'PASS diff: 0 of 2 files differ\n')
+
+        def test_diff_withholds_secret_content(self):
+            self.cfg['secret_files'] = [str(self.live)]
+            out = self.ok('--diff')
+            self.assertIn(f'{self.live}: content differs (secret: not shown)\n', out)
+            self.assertNotIn('-old', out)
+            self.assertNotIn('+new', out)
+            self.assertIn('+[Service]', out)
+
+        def test_diff_runs_from_staging_dir_without_root(self):
+            self.cfg['require_root'] = True
+            staging = Path(self.tmp.name) / 'home' / 'app-stage'
+            self.stage(staging)
+            code, out, _ = self.run_mode('--diff', where=staging)
+            self.assertEqual(code, 0, out)
+            self.assertTrue(out.endswith('PASS diff: 2 of 2 files differ\n'))
+
+        def test_diff_reports_unreadable_files(self):
+            if os.geteuid() == 0:
+                self.skipTest('running as root')
+            self.live.chmod(0)
+            self.fails('--diff', 'unreadable without root: ' + str(self.live))
+
+        # --- detached apply ------------------------------------------------------
+
+        def test_detached_apply_runs_apply_in_its_own_unit(self):
+            unit = self.root.name + '-apply'
+            out = self.ok('--apply-detached')
+            lines = out.splitlines()
+            self.assertEqual(lines[0], f'Apply detached as {unit}.service; output in '
+                                       f'{self.root}/apply.log')
+            self.assertIn('PASS staged files installed', out)
+            self.assertTrue(lines[-1].startswith('Applied at '), out)
+            self.assertEqual(self.live.read_bytes(), b'new\n')
+            self.assertEqual((self.root / 'apply.exit').read_text(), '0\n')
+            start = next(c for c in self.calls() if c.startswith(f'systemd-run --unit={unit} '))
+            self.assertIn(' --collect ', start)
+            self.assertEqual(self.armed(), [self.root.name + '-rollback'])
+            self.assertEqual([line.split(': ', 1)[0] for line in self.syslog()],
+                             [f'staged-change user.notice {self.root.name} --apply'] * 2)
+            self.fails('--apply-detached', 'transaction already used')
+            self.ok('--accept')
+
+        def test_detached_apply_ends_with_the_apply_result(self):
+            self.cfg['target_fails'] = True
+            code, out, _ = self.run_mode('--apply-detached')
+            self.assertEqual(code, 1, out)
+            self.assertIn('PASS rolled back', out)
+            self.assertEqual(out.splitlines()[-1], 'FAIL apply: service answers 503')
+            self.assertEqual(self.live.read_bytes(), b'old\n')
+
+        def test_detached_apply_that_vanishes_is_reported(self):
+            (self.state / 'lose-apply').touch()
+            (self.state / f'down-{self.root.name}-apply.service').touch()
+            self.fails('--apply-detached', 'apply ended without a result')
+            self.assertEqual(self.live.read_bytes(), b'old\n')
+            self.fails('--apply-detached', 'apply already started')
+
+        def test_failed_detach_leaves_the_transaction_unused(self):
+            (self.state / 'fail-run').touch()
+            self.fails('--apply-detached', 'systemd-run')
+            self.assertFalse((self.root / 'apply.log').exists())
+            (self.state / 'fail-run').unlink()
+            self.ok('--apply-detached')
+
         # --- timer without systemd (sh only) -------------------------------------
 
         def wait_for(self, predicate, timeout=20):
@@ -821,6 +966,25 @@ class Shared:
             self.assertTrue(self.wait_for((self.root / 'ROLLED_BACK.json').exists),
                             (self.root / 'rollback.log').read_text())
             self.assertEqual(self.live.read_bytes(), b'old\n')
+
+        def test_detached_apply_outlives_the_session(self):
+            if not self.variant.SUPPORTS_SLEEP_TIMER:
+                self.skipTest('variant needs systemd')
+            self.cfg.update(supervisor='none', units=[], protected_units=[], on_boot='off',
+                            reload=[['sleep', '2']])
+            script = self.stage()
+            follower = subprocess.Popen(self.variant.command(script, '--apply-detached'),
+                                        env=self.env(), stdout=subprocess.PIPE,
+                                        stderr=subprocess.STDOUT, start_new_session=True)
+            self.assertTrue(self.wait_for((self.root / 'before.json').exists))
+            os.killpg(follower.pid, signal.SIGHUP)  # the session ends mid-apply
+            self.assertEqual(follower.wait(timeout=10), -signal.SIGHUP, follower.stdout.read())
+            self.assertTrue(self.wait_for((self.root / 'apply.exit').exists),
+                            (self.root / 'apply.log').read_text())
+            self.assertEqual((self.root / 'apply.exit').read_text(), '0\n',
+                             (self.root / 'apply.log').read_text())
+            self.assertEqual(self.live.read_bytes(), b'new\n')
+            self.ok('--accept')
 
         def test_sleep_timer_is_cancelled_by_accept(self):
             if not self.variant.SUPPORTS_SLEEP_TIMER:
