@@ -72,6 +72,11 @@ BOOT_UNIT_DIR = None       # None: /etc/systemd/system, or ~/.config/systemd/use
 # Evidence copies (before/verified/ACCEPTED/ROLLED_BACK.json) for read-back
 # without root, owned by the staging directory's owner. None disables them.
 STAGE_OUT = None           # e.g. Path('/home/<user>/<name>-stage/out')
+# The transaction this one builds on, for dependent changes applied in order:
+# its directory under BACKUP_BASE. --apply needs it applied and not rolled
+# back; --accept and --extend act on it first; its rollback (manual, timer or
+# boot) rolls this one back first. None: the transaction stands alone.
+AFTER = None               # e.g. Path('/root/.backups/<first>-<stamp>')
 # Live path -> staged file next to this script, its mode/owner/group (names
 # or numeric ids), and 'base': a sha256 prefix (>= 12 hex) of the live file the
 # change was reviewed against, or '' when the file must not exist yet. A
@@ -366,6 +371,61 @@ def arm(seconds, generation):
     return state
 
 
+def dependents():
+    """Transactions applied with AFTER pointing here, oldest first."""
+    path = ROOT / 'dependents'
+    return path.read_text().splitlines() if path.exists() else []
+
+
+def run_tx(directory, *args):
+    """Run a mode of another transaction's script, its output passed through;
+    True when it passed."""
+    directory = Path(directory)
+    if (directory / 'deploy.py').is_file():
+        command = [sys.executable, str(directory / 'deploy.py'), *args]
+    elif (directory / 'deploy.sh').is_file():
+        command = ['sh', str(directory / 'deploy.sh'), *args]
+    else:
+        raise Fail(f'no deploy.py or deploy.sh in {directory}')
+    sys.stdout.flush()
+    return subprocess.run(command, check=False, stdin=subprocess.DEVNULL).returncode == 0
+
+
+def register():
+    """Add this transaction to AFTER/dependents under AFTER's lock, so that a
+    rollback of AFTER, running or about to, sees it or sees it never applied."""
+    after = Path(AFTER)
+    try:
+        lock = os.open(after, os.O_RDONLY)
+    except OSError:
+        raise Fail(f'AFTER not applied: {after} missing') from None
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if not (after / 'before.json').exists():
+            raise Fail(f'AFTER not applied: {after}')
+        if (after / 'ROLLED_BACK.json').exists():
+            raise Fail(f'AFTER rolled back: {after}')
+        with open(after / 'dependents', 'a', encoding='utf-8') as fh:
+            fh.write(f'{ROOT}\n')
+    finally:
+        os.close(lock)
+
+
+def chain_first(mode, args):
+    """--accept and --extend act on AFTER before this transaction takes its own
+    lock: a rollback of AFTER holds AFTER's lock and waits for this one's."""
+    if not AFTER or not (Path(AFTER) / 'before.json').exists():
+        return
+    after = Path(AFTER)
+    if mode == '--accept' and not (after / 'ACCEPTED.json').exists():
+        if not run_tx(after, '--accept'):
+            raise Fail(f'AFTER not accepted: {after}')
+    if mode == '--extend' and not any((after / m).exists()
+                                      for m in ('ACCEPTED.json', 'ROLLED_BACK.json')):
+        if not run_tx(after, '--extend', *args):
+            raise Fail(f'AFTER not extended: {after}')
+
+
 def boot_paths():
     units = Path(BOOT_UNIT_DIR) if BOOT_UNIT_DIR else (
         Path.home() / '.config/systemd/user' if SCOPE == 'user' else Path('/etc/systemd/system'))
@@ -583,6 +643,8 @@ def apply():
     problems = preflight()
     if problems:
         raise Fail('; '.join(problems))
+    if AFTER:
+        register()
     previous_dir = ROOT / 'previous'
     previous_dir.mkdir(mode=0o700)
     previous = {}
@@ -707,6 +769,8 @@ def extend(seconds=None):
 def accept(by='user'):
     if (ROOT / 'ROLLED_BACK.json').exists():
         raise Fail('already rolled back: stage a new transaction')
+    if AFTER and not (Path(AFTER) / 'ACCEPTED.json').exists():
+        raise Fail(f'AFTER not accepted: {AFTER}')
     verify()
     # The marker goes first: a timer firing between these steps then refuses.
     save('ACCEPTED.json', {'at': now(), 'transaction': str(ROOT), 'by': by})
@@ -725,6 +789,10 @@ def rollback():
         say('PASS already rolled back')
         return
     before = load('before.json')
+    # Dependents first, newest first, while this timer still covers the change.
+    for dependent in reversed(dependents()):
+        if (Path(dependent) / 'before.json').exists() and not run_tx(dependent, '--rollback'):
+            raise Fail('dependent not rolled back, nothing restored here: ' + dependent)
     disarm()  # a manual rollback must not race the timer
     # Restore only what this transaction wrote: a third version is someone's
     # manual fix, and overwriting it would be worse than leaving it.
@@ -817,7 +885,8 @@ def status():
     state = {'transaction': str(ROOT), 'markers': markers, 'timer_active': active,
              'rollback_at': timer.get('rollback_at') if active else None,
              'boot_hook': os.path.lexists(boot_paths()[1]),
-             'apply_running': apply_running(), 'apply_exit': int(code) if code.isdigit() else None}
+             'apply_running': apply_running(), 'apply_exit': int(code) if code.isdigit() else None,
+             'after': str(AFTER) if AFTER else None, 'dependents': dependents()}
     say('PASS status: ' + json.dumps(state))
 
 
@@ -835,6 +904,9 @@ def guard(mode):
         raise Fail('ON_EXPIRY must be rollback or verify')
     if ON_BOOT not in ('rollback', 'rearm', 'off'):
         raise Fail('ON_BOOT must be rollback, rearm or off')
+    if AFTER and (not Path(AFTER).is_relative_to(BACKUP_BASE)
+                  or Path(AFTER) in (ROOT, Path(BACKUP_BASE))):
+        raise Fail(f'AFTER must be another transaction directory under {BACKUP_BASE}')
     if SCOPE == 'user' and os.geteuid() == 0:
         raise Fail("user scope runs as the files' owner, not root")
     if mode in ('--check', '--diff'):
@@ -854,6 +926,7 @@ def main(argv):
     os.umask(0o077)
     try:
         guard(MODE)
+        chain_first(MODE, argv[2:])
         if MODE not in UNLOCKED:
             # Serializes modes: a timer-fired rollback waits for a running
             # --accept, then sees ACCEPTED.json and refuses.

@@ -1,18 +1,10 @@
 # Plan
 
-Open work for the `staged-change` skill, as of 2026-12-08 (plugin 0.11.1). It
+Open work for the `staged-change` skill, as of 2026-12-08 (plugin 0.12.0). It
 covers ideas raised during development and not yet implemented, problems
 found along the way, and what is still untested. Each entry says why it
 matters and where it touches. Every behaviour change lands in both templates,
 in a contract test and in a version bump (see [AGENTS.md](AGENTS.md)).
-
-## Features
-
-- **Several transactions at once.** Applying dependent transactions from one
-  `run.sh` is documented as a manual pattern (apply in order, roll back in
-  reverse). A group file listing the transactions, with one `--accept` and
-  one reverse-order rollback, would remove the manual bookkeeping. Low
-  priority until a real change needs it.
 
 ## Testing
 

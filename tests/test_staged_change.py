@@ -164,6 +164,7 @@ class PythonVariant(Variant):
             f"ON_BOOT = {cfg['on_boot']!r}",
             f"BOOT_UNIT_DIR = {cfg['boot_unit_dir']!r}",
             f"STAGE_OUT = {cfg['stage_out']!r}",
+            f"AFTER = Path({cfg['after']!r})" if cfg['after'] else 'AFTER = None',
             f"FILES = {files!r}",
             f"RELOAD = {cfg['reload']!r}",
             f"ENABLE = {cfg['enable']!r}",
@@ -219,6 +220,7 @@ class ShVariant(Variant):
             f"INIT_DIR={q(cfg['init_dir'])}",
             f"SUPERVISOR={cfg.get('supervisor', 'systemd')}",
             f"STAGE_OUT={q(cfg['stage_out'] or '')}",
+            f"AFTER={q(cfg['after'] or '')}",
             f"FILES={q(chr(10) + lines + chr(10))}",
             f"SECRET_FILES={q(' '.join(cfg['secret_files']))}",
             f"UNITS={q(' '.join(cfg['units']))}",
@@ -302,6 +304,7 @@ class Shared:
                 'reload': [['systemctl', 'daemon-reload'], ['systemctl', 'restart', 'app']],
                 'units': ['app.service'], 'protected_paths': [str(self.protected)],
                 'protected_units': ['ssh.service'], 'enable': [], 'disable': [], 'sysctl': {},
+                'after': None,
             }
 
         def tearDown(self):
@@ -605,7 +608,7 @@ class Shared:
             self.assertEqual(state, {'transaction': str(self.root), 'timer_active': True,
                                      'markers': ['before.json', 'verified.json'],
                                      'boot_hook': True, 'apply_running': False,
-                                     'apply_exit': None})
+                                     'apply_exit': None, 'after': None, 'dependents': []})
             self.assertAlmostEqual(rollback_at.timestamp(), time.time() + 600, delta=30)
             self.ok('--accept')
             self.assertEqual(self.status()['rollback_at'], None)
@@ -1268,6 +1271,92 @@ class Shared:
             self.assertEqual((self.status()['apply_running'], self.status()['apply_exit']),
                              (False, 0))
             self.ok('--accept')
+
+        # --- chains: AFTER -------------------------------------------------------
+
+        def stage_dependent(self):
+            """A second transaction, AFTER this one, that installs etc/second.conf."""
+            root2 = self.backups / 'app-20261208T110000Z'
+            second = self.etc / 'second.conf'
+            saved = self.cfg
+            self.cfg = dict(saved, after=str(self.root),
+                            files=[(str(second), 'app.conf', 0o644, '')])
+            try:
+                self.stage(root2)
+            finally:
+                self.cfg = saved
+            return root2, second
+
+        def ok_at(self, where, mode, *args):
+            code, out, err = self.run_mode(mode, *args, where=where)
+            self.assertEqual(code, 0, f'{mode}: {out}{err}')
+            return out
+
+        def test_chain_rollback_of_first_rolls_back_dependent_first(self):
+            self.ok('--apply')
+            root2, second = self.stage_dependent()
+            self.ok_at(root2, '--apply')
+            self.assertEqual(second.read_bytes(), b'new\n')
+            self.assertEqual(self.status()['dependents'], [str(root2)])
+            out = self.ok('--expire')
+            first = out.index('PASS rolled back')
+            self.assertLess(first, out.rindex('PASS rolled back'), out)
+            self.assertTrue((root2 / 'ROLLED_BACK.json').exists())
+            self.assertFalse(second.exists())
+            self.assertEqual(self.live.read_bytes(), b'old\n')
+            self.assertEqual(self.armed(), [])
+            self.assertEqual(self.ok('--rollback').splitlines()[-1], 'PASS already rolled back')
+
+        def test_chain_accept_of_dependent_accepts_first(self):
+            self.ok('--apply')
+            root2, _ = self.stage_dependent()
+            self.ok_at(root2, '--apply')
+            self.assertEqual(self.ok_at(root2, '--status').count(f'"after": "{self.root}"'), 1)
+            out = self.ok_at(root2, '--accept')
+            self.assertEqual(out.count('PASS accepted'), 2, out)
+            self.assertTrue((self.root / 'ACCEPTED.json').exists())
+            self.assertEqual(self.armed(), [])
+            # Undoing the first while the dependent stays accepted is refused.
+            (self.root / 'ACCEPTED.json').unlink()
+            self.fails('--rollback', 'dependent not rolled back, nothing restored here: '
+                       + str(root2))
+            self.assertEqual(self.live.read_bytes(), b'new\n')
+
+        def test_chain_dependent_accept_refused_while_first_cannot_accept(self):
+            self.ok('--apply')
+            root2, second = self.stage_dependent()
+            self.ok_at(root2, '--apply')
+            self.live.write_bytes(b'edited by hand\n')  # the first no longer verifies
+            code, out, _ = self.run_mode('--accept', where=root2)
+            self.assertEqual(code, 1, out)
+            self.assertIn('FAIL accept: AFTER not accepted: ' + str(self.root), out)
+            self.assertFalse((root2 / 'ACCEPTED.json').exists())
+            self.assertEqual(second.read_bytes(), b'new\n')
+
+        def test_chain_extend_of_dependent_extends_first(self):
+            self.ok('--apply')
+            root2, _ = self.stage_dependent()
+            self.ok_at(root2, '--apply')
+            self.ok_at(root2, '--extend', '900')
+            self.assertEqual(self.armed(), [f'{self.root.name}-rollback-1',
+                                            f'{root2.name}-rollback-1'])
+
+        def test_chain_apply_needs_first_applied_and_pending(self):
+            root2, second = self.stage_dependent()
+            code, out, _ = self.run_mode('--apply', where=root2)
+            self.assertIn('FAIL apply: AFTER not applied', out)
+            self.ok('--apply')
+            self.ok('--rollback')
+            code, out, _ = self.run_mode('--apply', where=root2)
+            self.assertEqual(code, 1, out)
+            self.assertIn('FAIL apply: AFTER rolled back: ' + str(self.root), out)
+            self.assertFalse(second.exists())
+            self.assertFalse((root2 / 'before.json').exists())
+            self.assertEqual(self.armed(), [])
+
+        def test_chain_after_must_be_another_transaction(self):
+            self.cfg['after'] = str(self.root)
+            self.fails('--status', 'AFTER must be another transaction directory under')
 
         def test_sleep_timer_is_cancelled_by_accept(self):
             if not self.variant.SUPPORTS_SLEEP_TIMER:

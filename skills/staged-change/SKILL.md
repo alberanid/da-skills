@@ -154,5 +154,5 @@ lists what remains untested.
 [REFERENCE.md](REFERENCE.md) covers validators, `--diff`, `--extend`, syslog and alerts,
 the expiry policy, reboots, user scope,
 changes the template lacks, hosts without systemd or Python, changes that can
-cut the SSH session, several transactions at once, rolling back an accepted
+cut the SSH session, dependent transactions chained with `AFTER`, rolling back an accepted
 change, and the failure modes.

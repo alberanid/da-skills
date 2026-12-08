@@ -69,6 +69,11 @@ SUPERVISOR=auto              # systemd, none (background sleep timer) or auto
 # Evidence copies of the JSON markers, owned by the staging directory's
 # owner, for read-back without root. Empty disables them.
 STAGE_OUT=                   # e.g. /home/<user>/<name>-stage/out
+# The transaction this one builds on, for dependent changes applied in order:
+# its directory under BACKUP_BASE. --apply needs it applied and not rolled
+# back; --accept and --extend act on it first; its rollback (manual, timer or
+# boot) rolls this one back first. Empty: the transaction stands alone.
+AFTER=                       # e.g. /root/.backups/<first>-<stamp>
 # One line per file: live path, staged file next to this script, mode, owner,
 # group (names or numeric ids), base, then optionally a validator. base is a
 # sha256 prefix (>= 12 hex) of the live file the change was reviewed against,
@@ -525,19 +530,76 @@ lock() {
         err "cannot lock $ROOT"
         return
     fi
+    mklock "$ROOT" || return
+    trap 'rm -rf "$ROOT/.lock"' EXIT
+}
+
+# The lock without flock: a .lock directory in transaction directory $1,
+# holding the PID; one left by a holder that died is taken over.
+mklock() {
     _try=0
-    until mkdir "$ROOT/.lock" 2>/dev/null; do
-        _holder=$(cat "$ROOT/.lock/pid" 2>/dev/null)
+    until mkdir "$1/.lock" 2>/dev/null; do
+        _holder=$(cat "$1/.lock/pid" 2>/dev/null)
         if [ -n "$_holder" ] && ! kill -0 "$_holder" 2>/dev/null; then
-            rm -rf "$ROOT/.lock"
+            rm -rf "$1/.lock"
             continue
         fi
         _try=$((_try + 1))
-        [ "$_try" -le 900 ] || { err "lock held: $ROOT/.lock"; return; }
+        [ "$_try" -le 900 ] || { err "lock held: $1/.lock"; return; }
         sleep 1
     done
-    echo $$ >"$ROOT/.lock/pid"
-    trap 'rm -rf "$ROOT/.lock"' EXIT
+    echo $$ >"$1/.lock/pid"
+}
+
+# Runs a mode of another transaction's script, its output passed through.
+run_tx() { # dir mode [seconds]
+    _dir=$1
+    shift
+    if [ -f "$_dir/deploy.py" ]; then
+        python3 "$_dir/deploy.py" "$@" </dev/null 9<&-
+    elif [ -f "$_dir/deploy.sh" ]; then
+        sh "$_dir/deploy.sh" "$@" </dev/null 9<&-
+    else
+        echo "no deploy.py or deploy.sh in $_dir"
+        return 1
+    fi
+}
+
+# Adds this transaction to AFTER/dependents under AFTER's lock, so that a
+# rollback of AFTER, running or about to, sees it or sees it never applied.
+register() {
+    [ -d "$AFTER" ] || { err "AFTER not applied: $AFTER missing"; return; }
+    if command -v flock >/dev/null 2>&1; then
+        { flock 8 || { err "cannot lock $AFTER"; return; }; add_dependent; } 8<"$AFTER"
+        return
+    fi
+    mklock "$AFTER" || return
+    add_dependent
+    _rc=$?
+    rm -rf "$AFTER/.lock"
+    return "$_rc"
+}
+
+add_dependent() {
+    [ -f "$AFTER/before.json" ] || { err "AFTER not applied: $AFTER"; return; }
+    [ ! -e "$AFTER/ROLLED_BACK.json" ] || { err "AFTER rolled back: $AFTER"; return; }
+    echo "$ROOT" >>"$AFTER/dependents" || err "cannot write $AFTER/dependents"
+}
+
+# --accept and --extend act on AFTER before this transaction takes its own
+# lock: a rollback of AFTER holds AFTER's lock and waits for this one's.
+chain_first() {
+    [ -n "$AFTER" ] && [ -f "$AFTER/before.json" ] || return 0
+    case $MODE in
+        --accept)
+            [ -e "$AFTER/ACCEPTED.json" ] || run_tx "$AFTER" --accept ||
+                err "AFTER not accepted: $AFTER"
+            ;;
+        --extend)
+            [ -e "$AFTER/ACCEPTED.json" ] || [ -e "$AFTER/ROLLED_BACK.json" ] ||
+                run_tx "$AFTER" --extend ${ARG:+"$ARG"} || err "AFTER not extended: $AFTER"
+            ;;
+    esac
 }
 
 problem() {
@@ -799,6 +861,7 @@ apply() {
     [ ! -e "$ROOT/before.json" ] || { err "transaction already used (before.json exists): stage a new one"; return; }
     preflight
     [ -z "$PROBLEMS" ] || { err "$PROBLEMS"; return; }
+    [ -z "$AFTER" ] || register || return
     mkdir -m 700 "$ROOT/previous" || { err "cannot create $ROOT/previous"; return; }
     : >"$ROOT/previous/index"
     : >"$ROOT/previous/created_dirs.tmp"
@@ -923,6 +986,7 @@ extend() {
 
 accept() { # [by: user (default) or expiry]
     [ ! -e "$ROOT/ROLLED_BACK.json" ] || { err 'already rolled back: stage a new transaction'; return; }
+    [ -z "$AFTER" ] || [ -e "$AFTER/ACCEPTED.json" ] || { err "AFTER not accepted: $AFTER"; return; }
     verify || return
     # The marker goes first: a timer firing between these steps then refuses.
     save ACCEPTED.json "{\"at\": $(js "$(now)"), \"transaction\": $(js "$ROOT"), \"by\": $(js "${1:-user}")}" || return
@@ -968,6 +1032,17 @@ rollback() {
         return 0
     fi
     [ -f "$ROOT/before.json" ] || { err 'before.json missing: this transaction was never applied'; return; }
+    # Dependents first, newest first, while this timer still covers the change.
+    _deps=
+    if [ -f "$ROOT/dependents" ]; then
+        while IFS= read -r _d; do _deps=$_d$NL$_deps; done <"$ROOT/dependents"
+    fi
+    while IFS= read -r _d; do
+        [ -z "$_d" ] || [ ! -f "$_d/before.json" ] || run_tx "$_d" --rollback ||
+            { err "dependent not rolled back, nothing restored here: $_d"; return; }
+    done <<EOF
+$_deps
+EOF
     disarm || return # a manual rollback must not race the timer
     # Restore only what this transaction wrote: a third version is someone's
     # manual fix, and overwriting it would be worse than leaving it.
@@ -1057,7 +1132,12 @@ status() {
     if apply_running; then _running=true; fi
     [ ! -e "$ROOT/apply.exit" ] || _exit=$(cat "$ROOT/apply.exit")
     case $_exit in '' | *[!0-9]*) _exit=null ;; esac
-    say "PASS status: {\"transaction\": $(js "$ROOT"), \"markers\": [$_markers], \"timer_active\": $_active, \"rollback_at\": $_at, \"boot_hook\": $_hook, \"apply_running\": $_running, \"apply_exit\": $_exit}"
+    _after=null _deps=
+    [ -z "$AFTER" ] || _after=$(js "$AFTER")
+    if [ -f "$ROOT/dependents" ]; then
+        while IFS= read -r _d; do _deps=${_deps:+$_deps, }$(js "$_d"); done <"$ROOT/dependents"
+    fi
+    say "PASS status: {\"transaction\": $(js "$ROOT"), \"markers\": [$_markers], \"timer_active\": $_active, \"rollback_at\": $_at, \"boot_hook\": $_hook, \"apply_running\": $_running, \"apply_exit\": $_exit, \"after\": $_after, \"dependents\": [$_deps]}"
 }
 
 guard() {
@@ -1081,6 +1161,13 @@ guard() {
             fi
             ;;
         *) err 'BOOT_HOOK must be systemd, rc.d, local.d or auto'; return ;;
+    esac
+    case ${AFTER:+$AFTER/} in
+        '' | "$BACKUP_BASE"/?*) ;;
+        *) err "AFTER must be another transaction directory under $BACKUP_BASE"; return ;;
+    esac
+    case $AFTER/ in
+        "$ROOT"/) err "AFTER must be another transaction directory under $BACKUP_BASE"; return ;;
     esac
     ME=$(id -un)
     case $SCOPE in
@@ -1115,7 +1202,7 @@ umask 077
 # The read-only modes and the --apply-detached follower take no lock: the
 # detached --apply takes it.
 case $MODE in --check | --diff | --status | --apply-detached) NOLOCK=1 ;; *) NOLOCK= ;; esac
-if guard && { [ -n "$NOLOCK" ] || lock; } && "$FN"; then
+if guard && chain_first && { [ -n "$NOLOCK" ] || lock; } && "$FN"; then
     notify
     exit 0
 fi

@@ -19,6 +19,7 @@ script. Both variants write the same JSON markers (the keys below):
 | `ACCEPTED.json` | `--accept`, `--expire` | `by`: `user` or `expiry`; blocks `--rollback` |
 | `ROLLED_BACK.json` | `--rollback`, `--expire`, `--boot` | restore done; `invariants_differ` lists what did not come back |
 | `boot.log` | `--boot` from an init script | its output (`deploy.sh` without systemd) |
+| `dependents` | a dependent's `--apply` | one line per transaction applied with `AFTER` naming this one |
 
 `deploy.py` keeps the invariants inside `before.json`. `deploy.sh` keeps its
 machine state in text files instead: `previous/index`,
@@ -241,7 +242,7 @@ writes to `apply.log`, then its exit status to `apply.exit`. If the session
 drops, or Ctrl-C stops the wait, the apply goes on: read `apply.log` and
 `--status` from a new session. `--status` reports `"apply_running": true`
 until the apply ends, then `"apply_exit"` (null when no detached apply
-finished). A unit that ends without writing
+finished); `"after"` and `"dependents"` show a chain. A unit that ends without writing
 `apply.exit` (killed, or the host rebooted) is reported as `apply ended
 without a result`. The detached apply runs in the unit's clean environment,
 the same as the rollback timer's.
@@ -284,18 +285,38 @@ see [Reboots](#reboots)).
 
 ## Several transactions at once
 
-Give each one its own directory and timer, and apply them in dependency order
-from one `run.sh`. Accept them in the same order and roll back in reverse. One
-`run.sh` that applies several needs `set -e` between them. A failed second
-apply has already rolled back on its own, but the first is still pending. Say
-which one in the report.
+Changes that build on each other (a package config, then the firewall rule
+that opens its port) are separate transactions, each with its own directory
+and timer, chained with `AFTER`: the later one names the earlier one's
+directory. Stage them together, with the stamps fixed in each `run.sh`, and
+apply in order: `sudo sh ~/<first>-stage/run.sh && sudo sh
+~/<second>-stage/run.sh`. The `&&` matters: a failed first apply has already
+rolled back, and the second must not run on top of it.
+
+| Action | Effect on the chain |
+|---|---|
+| `--apply` of the later one | refused unless the earlier one is applied and not rolled back; records itself in the earlier one's `dependents` under its lock |
+| `--rollback`, expiry or boot rollback of the earlier one | rolls back each pending dependent first, newest first, while its own timer still holds; an accepted dependent refuses it before anything is restored |
+| `--accept` of the later one | accepts the earlier one first; refused while the earlier one is not accepted |
+| `--extend` of the later one | extends the earlier one first, so it does not expire under the later one |
+| `--status` | `after` and `dependents` |
+
+So the last transaction is the handle for the chain: `--extend` and
+`--accept` on it act on all of them, in order. A rollback of the later one
+alone leaves the earlier one pending under its own timer. Stage a chain
+with the same `ROLLBACK_AFTER` throughout: the earlier one then expires
+first and rolls the whole chain back in reverse. `ON_EXPIRY='verify'` on a
+later one rolls it back when its earlier one is still pending at expiry.
+Both variants can be mixed in a chain; the scripts must keep their names,
+`deploy.py` and `deploy.sh`.
 
 ## Rolling back an accepted change
 
 This is the user's decision. Once they make it: check that the live files still
 match the staged ones (`--verify`), remove `ACCEPTED.json`, then run
 `--rollback`. When later changes have built on the accepted one, roll those
-back first, newest first.
+back first, newest first: a chained one (`AFTER`) refuses the rollback
+until its accepted dependents are rolled back the same way.
 
 ## Failure modes
 
