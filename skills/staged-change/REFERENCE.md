@@ -4,7 +4,7 @@ Consult the section you need; [SKILL.md](SKILL.md) holds the steps.
 
 ## Transaction directory
 
-`/root/.backups/<name>-<stamp>/`, mode 0700, written only by the transaction
+`BACKUP_BASE/<name>-<stamp>/`, mode 0700, written only by the transaction
 script. Both variants write the same JSON markers (the keys below):
 
 | Entry | Written by | Meaning |
@@ -28,7 +28,8 @@ directory's owner, mode 0600. Evidence holds hashes, modes and probe results:
 keep secret values out of `probes()` and `check_target()`.
 
 With systemd, the timer is the transient unit `<name>-<stamp>-rollback.timer`,
-made by `systemd-run --on-active=<ROLLBACK_AFTER>s`. When it fires it runs
+made by `systemd-run --on-active=<ROLLBACK_AFTER>s` with `AccuracySec=1s`
+(systemd's default lets a timer fire up to a minute late). When it fires it runs
 `--rollback`, and its output goes to
 `journalctl -u <name>-<stamp>-rollback.service`.
 
@@ -65,6 +66,28 @@ from the file's own directory checks the wrong tree. Run that kind (`nft -c -f
 of the reload step instead: it then sees the installed files, and a failure
 rolls back at once. Some validators need root (`sshd -t` reads the host keys),
 so `--check` without root fails on them; the apply runs them as root.
+
+## User scope
+
+`SCOPE = 'user'` (`SCOPE=user`) changes files the user owns and their
+`systemctl --user` units, without root: dotfiles, a user service, an
+application's config under `~`. It runs as that user and refuses root;
+`systemctl` and `systemd-run` get `--user`, so the timer lives in the user's
+systemd manager. Preflight refuses:
+
+- a `FILES` owner other than the running user (chown to another user needs
+  root);
+- with systemd, a user without lingering (`loginctl enable-linger <user>`):
+  without it the user manager, and the timer with it, stops when the last
+  session ends, so a change that cuts the session would never roll back.
+
+`BACKUP_BASE` is a literal path (`/home/<user>/.local/state/staged-change`):
+the rollback runs from the user manager, whose environment need not match the
+login shell's `$XDG_STATE_HOME`. `RELOAD`/`reload()` commands write
+`systemctl --user` themselves. Run the modes from a login session over `ssh`,
+not through `sudo -u`, which leaves no `XDG_RUNTIME_DIR` and so no user bus.
+Without systemd (`SUPERVISOR=none`) the `sleep` timer survives logout unless
+logind runs with `KillUserProcesses=yes`.
 
 ## Changes beyond file installs
 

@@ -14,9 +14,12 @@ project's own rules (its `CLAUDE.md`/`AGENTS.md`, runbooks, plans) override
 this skill where they differ.
 
 Pick a short `<name>` and one UTC `<stamp>` (`date -u +%Y%m%dT%H%M%SZ`) and use
-them in every path: the transaction directory `/root/.backups/<name>-<stamp>/`
-on the host (the rollback copy and evidence, kept), and the staging directory
-`~<user>/<name>-stage/` (deleted after acceptance).
+them in every path: the transaction directory `<base>/<name>-<stamp>/` on the
+host (the rollback copy and evidence, kept), and the staging directory
+`~<user>/<name>-stage/` (deleted after acceptance). `<base>` is
+`/root/.backups` in **system scope** (root, system files and units), and
+`/home/<user>/.local/state/staged-change` in **user scope** (files the user
+owns and their `systemctl --user` units, no root).
 
 ## 1. Stage
 
@@ -30,7 +33,8 @@ on the host (the rollback copy and evidence, kept), and the staging directory
    systemd exist, otherwise [templates/deploy.sh](templates/deploy.sh)
    (POSIX `sh`; OpenWrt, BusyBox, Alpine; `SUPERVISOR=none` without systemd).
    Both have the same modes, markers and output lines. Fill in only the block
-   between `>>> change config` and `<<< change config`.
+   between `>>> change config` and `<<< change config`: `SCOPE` and
+   `BACKUP_BASE` (a literal `<base>`) first.
    `FILES` holds each file's mode/owner and the `base`: a sha256 prefix of
    the live file you diffed against. That prefix is the **drift** guard.
    Give every file that has a syntax checker a `validate` command with `%s`
@@ -43,7 +47,7 @@ on the host (the rollback copy and evidence, kept), and the staging directory
    unchanged. A change that is more than file installs (enabling a unit,
    sysctl, a package) gets an extra step and its inverse: see
    [REFERENCE.md](REFERENCE.md).
-4. Copy [templates/run.sh](templates/run.sh) and set its paths and `SCRIPT`. Set
+4. Copy [templates/run.sh](templates/run.sh) and set its paths, `B` and `SCRIPT`. Set
    `STAGE_OUT` to `<stage>/out` so the evidence is readable without root.
 5. Copy the script, `run.sh` and the staged files into the staging directory.
    That is the only write to the host at this stage. Run
@@ -64,6 +68,8 @@ ready-to-paste command:
 ```
 
 Hosts without `sudo` (OpenWrt) take `ssh root@<host> 'sh /root/<name>-stage/run.sh'`.
+User scope drops `sudo`: `! ssh -t <host> 'sh ~/<name>-stage/run.sh'`, and the
+same for the later modes.
 
 Say which `PASS` line to expect, and that the change rolls back by itself after
 `ROLLBACK_AFTER` (default 600 s) unless accepted. Say also that if the user
@@ -82,7 +88,7 @@ When the read-back needs more time than is left, give the extend command
 before `rollback_at`; the new window counts from when it runs:
 
 ```sh
-! ssh -t <host> 'sudo python3 /root/.backups/<name>-<stamp>/deploy.py --extend 900'
+! ssh -t <host> 'sudo python3 <base>/<name>-<stamp>/deploy.py --extend 900'
 ```
 
 If a check fails or differs from the staged intent, and apply already failed,
@@ -96,12 +102,13 @@ the host, or the failure is reported together with the rollback state.
 ## 4. Accept
 
 ```sh
-! ssh -t <host> 'sudo python3 /root/.backups/<name>-<stamp>/deploy.py --accept'
+! ssh -t <host> 'sudo python3 <base>/<name>-<stamp>/deploy.py --accept'
 ```
 
 (`sh …/deploy.sh --accept` for the sh variant.) Then confirm from your side:
-`out/ACCEPTED.json` exists, the timer is gone (`systemctl is-active <timer>`
-reports `inactive` for the timer named in `out/timer.json`; with
+`out/ACCEPTED.json` exists, the timer is gone (`systemctl is-active <timer>`,
+with `--user` in user scope, reports `inactive` for the timer named in
+`out/timer.json`; with
 `SUPERVISOR=none`, `--status` as root reports `"timer_active": false`), and
 the live files still
 match. A change that only proves itself after a reboot or a
@@ -119,6 +126,7 @@ removes the staging directory.
 Done when the project's records match the accepted live state, and the report
 lists what remains untested.
 
-[REFERENCE.md](REFERENCE.md) covers changes the template lacks, hosts without
-systemd or Python, changes that can cut the SSH session, several transactions
-at once, rolling back an accepted change, and the failure modes.
+[REFERENCE.md](REFERENCE.md) covers validators, `--extend`, user scope,
+changes the template lacks, hosts without systemd or Python, changes that can
+cut the SSH session, several transactions at once, rolling back an accepted
+change, and the failure modes.

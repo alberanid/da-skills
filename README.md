@@ -29,8 +29,12 @@ the window, the host restores itself. Each mode ends on one `PASS`/`FAIL` line.
 - [templates/deploy.sh](skills/staged-change/templates/deploy.sh): the same
   contract in POSIX `sh` for hosts without Python (OpenWrt, BusyBox, Alpine),
   with a `nohup`+`sleep` timer where systemd is missing.
-- [templates/run.sh](skills/staged-change/templates/run.sh): the root step,
+- [templates/run.sh](skills/staged-change/templates/run.sh): the apply step,
   which copies the staging directory into the transaction directory.
+
+Per-file validators run on the staged copy before anything changes,
+`--extend` moves the rollback deadline, and a user scope covers changes to a
+user's own files and `systemctl --user` units without root.
 - [REFERENCE.md](skills/staged-change/REFERENCE.md): extra state, hosts without
   systemd/Python, SSH-cutting changes, failure modes.
 

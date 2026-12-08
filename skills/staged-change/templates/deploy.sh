@@ -3,8 +3,9 @@
 #
 # POSIX sh variant of deploy.py for hosts without Python >= 3.9 (OpenWrt,
 # BusyBox, Alpine): same modes, transaction directory, JSON markers and
-# PASS/FAIL lines. Runs as root from /root/.backups/<name>-<stamp>/, next to
-# the staged files it installs. Single use: stage a new transaction to retry.
+# PASS/FAIL lines. Runs from BACKUP_BASE/<name>-<stamp>/, next to the staged
+# files it installs: as root in system scope, as the files' owner in user
+# scope. Single use: stage a new transaction to retry.
 # Needs sha256sum, stat -c and mktemp; uses flock when present (a mkdir lock
 # otherwise), and systemd-run, or nohup+sleep without systemd, for the timer.
 #
@@ -25,8 +26,13 @@ set -u
 
 # >>> change config: fill in for this change
 HOST=example                 # must equal `uname -n` on the target
+# system: root, the system manager. user: files the user owns and their
+# `systemctl --user` units, run as that user; needs lingering with systemd.
+SCOPE=system
+# A literal path, not $HOME or $XDG_*: the timer's environment differs. User
+# scope: /home/<user>/.local/state/staged-change.
 BACKUP_BASE=/root/.backups
-REQUIRE_ROOT=1
+REQUIRE_ROOT=1               # system scope; user scope refuses root
 ROLLBACK_AFTER=600           # seconds until the automatic rollback
 SUPERVISOR=auto              # systemd, none (nohup+sleep timer) or auto
 # Evidence copies of the JSON markers, owned by the staging directory's
@@ -48,7 +54,7 @@ PROTECTED_UNITS=''           # units that must not restart
 
 # Run after installing, and reload() again after restoring. Validators that
 # need the installed file (a config with includes: nft -c -f, nginx -t) go
-# before the restarts. Return non-zero on failure.
+# before the restarts. User scope: systemctl --user. Non-zero is a failure.
 reload() {
     : # systemctl daemon-reload && systemctl restart example.service
 }
@@ -62,7 +68,7 @@ rollback_reload() {
 # OpenRC `rc-service <svc> status`. pidof changes when a daemon restarts.
 unit_active() {
     if [ "$SUP" = systemd ]; then
-        [ "$(systemctl is-active "$1" 2>/dev/null)" = active ]
+        [ "$(sctl is-active "$1" 2>/dev/null)" = active ]
     else
         pidof "$1" >/dev/null
     fi
@@ -70,7 +76,7 @@ unit_active() {
 
 unit_start() {
     if [ "$SUP" = systemd ]; then
-        systemctl show "$1" -p ActiveEnterTimestampMonotonic --value
+        sctl show "$1" -p ActiveEnterTimestampMonotonic --value
     else
         pidof "$1" || true
     fi
@@ -96,10 +102,20 @@ MODE=${1:-}
 ARG=${2:-}
 ERR=
 SUP=
+ME=
 
 err() {
     ERR=$*
     return 1
+}
+
+# systemctl and systemd-run against the scope's manager.
+sctl() {
+    if [ "$SCOPE" = user ]; then systemctl --user "$@"; else systemctl "$@"; fi
+}
+
+srun() {
+    if [ "$SCOPE" = user ]; then systemd-run --user "$@"; else systemd-run "$@"; fi
 }
 
 now() {
@@ -235,7 +251,7 @@ timer_rec() {
 timer_active() { # [id]
     if [ $# -eq 0 ]; then timer_rec; set -- "$TIMER_ID"; fi
     if [ "$SUP" = systemd ]; then
-        [ "$(systemctl is-active "$1.timer" 2>/dev/null)" = active ]
+        [ "$(sctl is-active "$1.timer" 2>/dev/null)" = active ]
     else
         case $1 in '' | *[!0-9]*) return 1 ;; esac
         [ -r "/proc/$1/cmdline" ] || return 1
@@ -251,7 +267,8 @@ arm() { # seconds generation; records the timer in timer.id and timer.json
     [ "$2" = 0 ] || _unit=$TIMER-$2
     _armed=$(date -u +%s)
     if [ "$SUP" = systemd ]; then
-        _out=$(systemd-run --unit="$_unit" --on-active="${1}s" \
+        # AccuracySec: systemd may otherwise fire up to a minute after rollback_at.
+        _out=$(srun --unit="$_unit" --on-active="${1}s" --timer-property=AccuracySec=1s \
             /bin/sh "$SCRIPT" --rollback 2>&1) || { err "command failed: systemd-run: $_out"; return; }
     else
         # fd 9 (the flock) is closed so the timer cannot hold the lock.
@@ -268,7 +285,7 @@ arm() { # seconds generation; records the timer in timer.id and timer.json
 disarm() { # [id]
     if [ $# -eq 0 ]; then timer_rec; set -- "$TIMER_ID"; fi
     if [ "$SUP" = systemd ]; then
-        systemctl stop "$1.timer" >/dev/null 2>&1
+        sctl stop "$1.timer" >/dev/null 2>&1
     elif timer_active "$1"; then
         kill "$1"
     fi
@@ -324,6 +341,8 @@ pre_file() { # live src mode owner group base validator
     case $1$2 in
         *[!A-Za-z0-9._/@:+-]*) problem "unsupported characters in path: $1"; return 0 ;;
     esac
+    [ "$SCOPE" != user ] || [ "$4" = "$ME" ] || [ "$4" = "$(id -u)" ] ||
+        problem "user scope installs files owned by $ME only: $1"
     if [ ! -f "$ROOT/$2" ]; then
         problem "staged file missing: $2"
     elif [ -n "$7" ]; then
@@ -372,6 +391,10 @@ preflight() {
         unit_active "$_u" || problem "unit not active: $_u"
     done
     if timer_active; then problem "rollback timer already armed: $TIMER"; fi
+    if [ "$SCOPE" = user ] && [ "$SUP" = systemd ] &&
+        [ "$(loginctl show-user "$ME" -p Linger --value 2>/dev/null)" != yes ]; then
+        problem "user scope needs lingering (loginctl enable-linger $ME): without it the rollback timer stops with the last session"
+    fi
 }
 
 check() {
@@ -571,8 +594,14 @@ guard() {
         auto) if [ -d /run/systemd/system ]; then SUP=systemd; else SUP=none; fi ;;
         *) err "SUPERVISOR must be systemd, none or auto"; return ;;
     esac
+    ME=$(id -un)
+    case $SCOPE in
+        system) ;;
+        user) [ "$(id -u)" != 0 ] || { err "user scope runs as the files' owner, not root"; return; } ;;
+        *) err 'SCOPE must be system or user'; return ;;
+    esac
     [ "$MODE" != --check ] || return 0
-    [ "$REQUIRE_ROOT" != 1 ] || [ "$(id -u)" = 0 ] || { err 'run as root'; return; }
+    [ "$SCOPE" != system ] || [ "$REQUIRE_ROOT" != 1 ] || [ "$(id -u)" = 0 ] || { err 'run as root'; return; }
     case $ROOT/ in
         "$BACKUP_BASE"/?*) ;;
         *) err "run from a mode-0700 transaction directory under $BACKUP_BASE"; return ;;

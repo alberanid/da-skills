@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """Transaction script for one staged change: <describe the change>.
 
-Runs as root from its transaction directory /root/.backups/<name>-<stamp>/,
-next to the staged files it installs. Single use: stage a new transaction to
-retry. Requires Python >= 3.9 and systemd on the host; deploy.sh is the POSIX
-sh variant with the same modes, files and output lines.
+Runs from its transaction directory BACKUP_BASE/<name>-<stamp>/, next to the
+staged files it installs: as root in system scope, as the files' owner with
+the user's systemd manager in user scope. Single use: stage a new transaction
+to retry. Requires Python >= 3.9 and systemd on the host; deploy.sh is the
+POSIX sh variant with the same modes, files and output lines.
 
   --check     read-only preflight (drift, validators, health); runs from the staging
               directory too, without root where the files are readable
@@ -37,8 +38,13 @@ from pathlib import Path
 
 # >>> change config: fill in for this change
 HOST = 'example'           # must equal `uname -n` on the target
+# 'system': root, the system manager. 'user': files the user owns and their
+# `systemctl --user` units, run as that user; needs lingering.
+SCOPE = 'system'
+# A literal path, not $HOME or $XDG_*: the timer's environment differs. User
+# scope: Path('/home/<user>/.local/state/staged-change').
 BACKUP_BASE = Path('/root/.backups')
-REQUIRE_ROOT = True
+REQUIRE_ROOT = True        # system scope; user scope refuses root
 ROLLBACK_AFTER = 600       # seconds until the automatic rollback
 # Evidence copies (before/verified/ACCEPTED/ROLLED_BACK.json) for read-back
 # without root, owned by the staging directory's owner. None disables them.
@@ -56,7 +62,7 @@ FILES = {
 }
 # Commands run after installing, and again after restoring. Validators that
 # need the installed file (a config with includes: nft -c -f, nginx -t) go
-# before the restarts.
+# before the restarts. User scope: ['systemctl', '--user', ...].
 RELOAD = [
     # ['systemctl', 'daemon-reload'],
     # ['systemctl', 'restart', 'example.service'],
@@ -83,6 +89,7 @@ def check_target():
 ROOT = Path(__file__).resolve().parent
 SCRIPT = Path(__file__).resolve().name
 TIMER = ROOT.name + '-rollback'
+MANAGER = ['--user'] if SCOPE == 'user' else []  # for systemctl and systemd-run
 
 
 class Fail(Exception):
@@ -95,6 +102,10 @@ def run(*args, check=True, timeout=60):
         raise Fail(f"command failed ({result.returncode}): {' '.join(args)}: "
                    f'{result.stderr.strip()[:500]}')
     return result.stdout.strip()
+
+
+def systemctl(*args, check=False):
+    return run('systemctl', *MANAGER, *args, check=check)
 
 
 def now(after=0):
@@ -147,7 +158,7 @@ def wait_for(probe, what, timeout=30, interval=0.5):
 
 def wait_active(units, timeout=30):
     for unit in units:
-        wait_for(lambda u=unit: run('systemctl', 'is-active', u, check=False) == 'active',
+        wait_for(lambda u=unit: systemctl('is-active', u) == 'active',
                  'unit active: ' + unit, timeout)
 
 
@@ -189,8 +200,8 @@ def save(name, data):
 def invariants():
     return norm({
         'paths': {p: stat_of(p) if Path(p).exists() else None for p in PROTECTED_PATHS},
-        'unit_starts': {u: run('systemctl', 'show', u, '-p', 'ActiveEnterTimestampMonotonic',
-                               '--value') for u in PROTECTED_UNITS},
+        'unit_starts': {u: systemctl('show', u, '-p', 'ActiveEnterTimestampMonotonic', '--value',
+                                     check=True) for u in PROTECTED_UNITS},
         'probes': probes(),
     })
 
@@ -225,14 +236,15 @@ def timer_state():
 
 def timer_active(unit=None):
     unit = unit or timer_state()['timer']
-    return run('systemctl', 'is-active', unit + '.timer', check=False) == 'active'
+    return systemctl('is-active', unit + '.timer') == 'active'
 
 
 def arm(seconds, generation):
     """Arm a timer that runs --rollback after `seconds`; record it in timer.json."""
     unit = TIMER if generation == 0 else f'{TIMER}-{generation}'
-    run('systemd-run', '--unit=' + unit, f'--on-active={seconds}s',
-        sys.executable, str(ROOT / SCRIPT), '--rollback')
+    # AccuracySec: systemd may otherwise fire up to a minute after rollback_at.
+    run('systemd-run', *MANAGER, '--unit=' + unit, f'--on-active={seconds}s',
+        '--timer-property=AccuracySec=1s', sys.executable, str(ROOT / SCRIPT), '--rollback')
     state = {'timer': unit, 'generation': generation, 'seconds': seconds,
              'armed_at': now(), 'rollback_at': now(seconds)}
     save('timer.json', state)
@@ -241,7 +253,7 @@ def arm(seconds, generation):
 
 def disarm(unit=None):
     unit = unit or timer_state()['timer']
-    run('systemctl', 'stop', unit + '.timer', check=False)
+    systemctl('stop', unit + '.timer')
     if timer_active(unit):
         raise Fail('rollback timer still active: ' + unit + '.timer')
 
@@ -268,6 +280,20 @@ def validate(live, spec):
     return None
 
 
+def user_scope_problems():
+    me = pwd.getpwuid(os.geteuid()).pw_name
+    problems = [f'user scope installs files owned by {me} only: {live}'
+                for live, spec in FILES.items() if spec['owner'] not in (me, str(os.geteuid()))]
+    try:
+        linger = run('loginctl', 'show-user', me, '-p', 'Linger', '--value', check=False)
+    except OSError:
+        linger = 'unknown'
+    if linger != 'yes':
+        problems.append(f'user scope needs lingering (loginctl enable-linger {me}): without it '
+                        'the rollback timer stops with the last session')
+    return problems
+
+
 def preflight():
     problems = []
     for live, spec in FILES.items():
@@ -292,8 +318,10 @@ def preflight():
         elif path.exists():
             problems.append('live file exists, expected absent: ' + live)
     for unit in UNITS:
-        if run('systemctl', 'is-active', unit, check=False) != 'active':
+        if systemctl('is-active', unit) != 'active':
             problems.append('unit not active: ' + unit)
+    if SCOPE == 'user':
+        problems += user_scope_problems()
     if timer_active():
         problems.append('rollback timer already armed: ' + TIMER)
     return problems
@@ -384,7 +412,7 @@ def extend(seconds=None):
     # The new timer goes in before the old one is stopped: no unarmed gap.
     # Should the old one fire meanwhile, its rollback waits for this lock.
     new = arm(int(seconds), old['generation'] + 1)
-    run('systemctl', 'stop', old['timer'] + '.timer', check=False)
+    systemctl('stop', old['timer'] + '.timer')
     if timer_active(old['timer']):
         raise Fail(f"previous timer still active: {old['timer']}.timer still rolls back "
                    f"at {old.get('rollback_at', 'its original time')}")
@@ -460,9 +488,13 @@ MODES = {'--check': check, '--apply': apply, '--verify': verify, '--extend': ext
 def guard(mode):
     if os.uname().nodename != HOST:
         raise Fail(f'wrong host: {os.uname().nodename}, expected {HOST}')
+    if SCOPE not in ('system', 'user'):
+        raise Fail('SCOPE must be system or user')
+    if SCOPE == 'user' and os.geteuid() == 0:
+        raise Fail("user scope runs as the files' owner, not root")
     if mode == '--check':
         return
-    if REQUIRE_ROOT and os.geteuid() != 0:
+    if SCOPE == 'system' and REQUIRE_ROOT and os.geteuid() != 0:
         raise Fail('run as root')
     if not ROOT.is_relative_to(BACKUP_BASE) or ROOT.stat().st_mode & 0o077:
         raise Fail(f'run from a mode-0700 transaction directory under {BACKUP_BASE}')

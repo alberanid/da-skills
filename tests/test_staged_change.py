@@ -32,6 +32,7 @@ BUSYBOX = shutil.which('busybox')
 
 STUB_SYSTEMCTL = r'''#!/bin/sh
 echo "systemctl $*" >>"$STUB_STATE/calls"
+[ "$1" != --user ] || shift
 case "$1" in
 is-active)
     case "$2" in
@@ -53,6 +54,7 @@ exit 0
 
 STUB_SYSTEMD_RUN = r'''#!/bin/sh
 echo "systemd-run $*" >>"$STUB_STATE/calls"
+[ "$1" != --user ] || shift
 [ ! -e "$STUB_STATE/fail-run" ] || { echo 'Unit already exists' >&2; exit 1; }
 [ -e "$STUB_STATE/live-at-arming" ] || [ ! -e "$STUB_WATCH" ] ||
     cp "$STUB_WATCH" "$STUB_STATE/live-at-arming"
@@ -64,6 +66,11 @@ echo "checkconf $*" >>"$STUB_STATE/calls"
 if [ -e "$STUB_STATE/checkconf-fails" ]; then echo "line 1: unknown directive" >&2; exit 1; fi
 if [ -e "$STUB_STATE/checkconf-silent" ]; then exit 2; fi
 exit 0
+'''
+
+STUB_LOGINCTL = r'''#!/bin/sh
+echo "loginctl $*" >>"$STUB_STATE/calls"
+if [ -e "$STUB_STATE/no-linger" ]; then echo no; else echo yes; fi
 '''
 
 
@@ -94,7 +101,8 @@ class PythonVariant(Variant):
     def render(self, cfg):
         files = {}
         for live, src, mode, base, *validate in cfg['files']:
-            files[live] = {'src': src, 'mode': mode, 'owner': OWNER, 'group': GROUP, 'base': base}
+            files[live] = {'src': src, 'mode': mode, 'owner': cfg['owner'], 'group': GROUP,
+                           'base': base}
             if validate:
                 files[live]['validate'] = validate[0]
         probe = cfg.get('probe_file')
@@ -102,6 +110,7 @@ class PythonVariant(Variant):
                   else "    return 'staged files installed'")
         return '\n'.join([
             f"HOST = {cfg['host']!r}",
+            f"SCOPE = {cfg['scope']!r}",
             f"BACKUP_BASE = Path({cfg['backup_base']!r})",
             f"REQUIRE_ROOT = {cfg['require_root']!r}",
             f"ROLLBACK_AFTER = {cfg['rollback_after']!r}",
@@ -134,7 +143,7 @@ class ShVariant(Variant):
     def render(self, cfg):
         q = shlex.quote
         lines = '\n'.join(
-            f'{live} {src} {mode:04o} {OWNER} {GROUP} {base or "-"} '
+            f'{live} {src} {mode:04o} {cfg["owner"]} {GROUP} {base or "-"} '
             f'{" ".join(validate[0]) if validate else ""}'.rstrip()
             for live, src, mode, base, *validate in cfg['files'])
         reload = ' && '.join(shlex.join(c) for c in cfg['reload']) or ':'
@@ -143,6 +152,7 @@ class ShVariant(Variant):
                   else "echo 'staged files installed'")
         return '\n'.join([
             f"HOST={q(cfg['host'])}",
+            f"SCOPE={q(cfg['scope'])}",
             f"BACKUP_BASE={q(cfg['backup_base'])}",
             f"REQUIRE_ROOT={1 if cfg['require_root'] else 0}",
             f"ROLLBACK_AFTER={cfg['rollback_after']}",
@@ -195,7 +205,7 @@ class Shared:
             self.bin = base / 'bin'
             self.bin.mkdir()
             for name, body in [('systemctl', STUB_SYSTEMCTL), ('systemd-run', STUB_SYSTEMD_RUN),
-                               ('checkconf', STUB_CHECKCONF)]:
+                               ('checkconf', STUB_CHECKCONF), ('loginctl', STUB_LOGINCTL)]:
                 (self.bin / name).write_text(body)
                 (self.bin / name).chmod(0o755)
             if isinstance(self.variant, BusyBoxVariant):
@@ -208,7 +218,8 @@ class Shared:
                         (bbdir / applet).symlink_to(str(BUSYBOX))
                 self.variant.bbdir = str(bbdir)
             self.cfg = {
-                'host': HOST, 'backup_base': str(self.backups), 'require_root': False,
+                'host': HOST, 'scope': 'system', 'owner': OWNER,
+                'backup_base': str(self.backups), 'require_root': False,
                 'rollback_after': 600, 'stage_out': None,
                 'files': [(str(self.live), 'app.conf', 0o644, self.sha(self.live)[:16]),
                           (str(self.dropin), 'unit.conf', 0o644, '')],
@@ -299,7 +310,7 @@ class Shared:
             self.assertEqual(verified['files'][str(self.live)]['sha256'], self.sha(self.live))
             arm = [c for c in self.calls() if c.startswith('systemd-run ')]
             self.assertEqual(len(arm), 1)
-            self.assertIn('--on-active=600s', arm[0])
+            self.assertIn('--on-active=600s --timer-property=AccuracySec=1s ', arm[0])
             self.assertTrue(arm[0].endswith(' --rollback'))
 
         def test_drift_refuses_before_any_change(self):
@@ -552,6 +563,37 @@ class Shared:
                 code, _, err = self.run_mode(*args)
                 self.assertEqual(code, 2, args)
                 self.assertIn('--extend [SECONDS]', err)
+
+        # --- user scope ----------------------------------------------------------
+
+        def test_user_scope_uses_the_user_manager(self):
+            self.cfg.update(scope='user', require_root=True)  # ignored in user scope
+            self.ok('--apply')
+            self.ok('--extend', '900')
+            self.ok('--accept')
+            manager = [c for c in self.calls() if c.startswith(('systemctl', 'systemd-run'))
+                       and not c.startswith(('systemctl daemon-reload', 'systemctl restart'))]
+            self.assertTrue(manager)
+            self.assertEqual([c for c in manager if ' --user ' not in c], [])
+            self.assertIn(f'loginctl show-user {OWNER} -p Linger --value', self.calls())
+            self.assertEqual(self.armed(), [])
+
+        def test_user_scope_needs_lingering(self):
+            self.cfg['scope'] = 'user'
+            (self.state / 'no-linger').touch()
+            self.fails('--apply', f'loginctl enable-linger {OWNER}')
+            self.assertFalse(self.armed())
+            self.assertEqual(self.live.read_bytes(), b'old\n')
+
+        def test_user_scope_installs_only_own_files(self):
+            if OWNER == 'root':
+                self.skipTest('running as root')
+            self.cfg.update(scope='user', owner='root')
+            self.fails('--check', f'user scope installs files owned by {OWNER} only: {self.live}')
+
+        def test_unknown_scope(self):
+            self.cfg['scope'] = 'host'
+            self.fails('--status', 'SCOPE must be system or user')
 
         # --- timer without systemd (sh only) -------------------------------------
 
