@@ -415,6 +415,10 @@ class Shared:
             self.assertIn('--on-active=600s --timer-property=AccuracySec=1s ', arm[0])
             self.assertTrue(arm[0].endswith(' --expire'))
 
+        def test_applied_line_names_the_timer_unit(self):
+            name = self.root.name + '-rollback'
+            self.assertIn(f'unless accepted ({name}.timer)', self.ok('--apply'))
+
         def test_drift_refuses_before_any_change(self):
             self.live.write_bytes(b'edited by hand\n')
             self.fails('--apply', 'live file differs from reviewed base: ' + str(self.live))
@@ -542,16 +546,13 @@ class Shared:
             self.assertEqual((timer['timer'], timer['generation'], timer['seconds']),
                              (unit + '-1', 1, 900))
             self.assertEqual(out, f"PASS extended: automatic rollback at {timer['rollback_at']} "
-                                  f"unless accepted ({unit}-1{self.unit_suffix()})\n")
+                                  f"unless accepted ({unit}-1.timer)\n")
             self.assertEqual(self.status()['rollback_at'], timer['rollback_at'])
             self.ok('--extend')
             self.assertEqual(self.armed(), [unit + '-2'])
             self.assertEqual(self.marker('timer.json')['seconds'], 600)
             self.ok('--accept')
             self.assertEqual(self.armed(), [])
-
-        def unit_suffix(self):
-            return '.timer' if isinstance(self.variant, PythonVariant) else ''
 
         def test_extend_refuses_outside_the_pending_window(self):
             self.fails('--extend', 'before.json missing')

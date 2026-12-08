@@ -1,6 +1,6 @@
 # Plan
 
-Open work for the `staged-change` skill, as of 2026-12-08 (plugin 0.12.2). It
+Open work for the `staged-change` skill, as of 2026-12-08 (plugin 0.12.3). It
 covers ideas raised during development and not yet implemented, problems
 found along the way, and what is still untested. Each entry says why it
 matters and where it touches. Every behaviour change lands in both templates,
@@ -8,12 +8,15 @@ in a contract test and in a version bump (see [AGENTS.md](AGENTS.md)).
 
 ## Testing
 
-- **Real reboot.** The boot hook is tested by simulating a change of boot id,
-  and its unit passes `systemd-analyze verify`, but no host has rebooted with
-  a pending transaction. Test `rollback` and `rearm` on a disposable VM.
-- **System scope on real systemd.** End-to-end runs so far used the user
-  manager. Run the timer, `--extend`, the boot hook and `--apply-detached`
-  as root on a disposable VM.
+- **User scope across a reboot.** 2026-12-08, on a disposable Debian 13 VM
+  (systemd 257, QEMU/KVM), as root with the system manager, both variants:
+  a reboot while pending rolled back through the boot unit; `rearm`
+  re-armed once, then rolled back on the next reboot, or was accepted and
+  left nothing on the reboot after; an `AFTER` chain of both variants
+  rolled back in reverse at boot; the timer fired and rolled back on its
+  own; `--extend` and `--accept` on a dependent covered the chain;
+  `--apply-detached` ran every apply. Not run: user scope (lingering, the
+  user manager's timer) across a reboot.
 - **OpenWrt boot.** CI runs the BusyBox contract tests on the
   `openwrt/rootfs` image with its own BusyBox and no systemd (2026-12-08:
   it lacks `stat` and `diff`, now handled). The `rc.d` and OpenRC `local.d`

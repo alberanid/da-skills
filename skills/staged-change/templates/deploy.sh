@@ -439,6 +439,12 @@ running_as() { # pid tag
     return 1
 }
 
+# The armed timer as the result lines name it: the unit, as deploy.py names
+# it, or the sleep timer's PID.
+timer_name() {
+    if [ "$SUP" = systemd ]; then echo "$TIMER_ID.timer"; else echo "PID $TIMER_ID"; fi
+}
+
 timer_active() { # [id]
     if [ $# -eq 0 ]; then timer_rec; set -- "$TIMER_ID"; fi
     if [ "$SUP" = systemd ]; then
@@ -941,7 +947,7 @@ apply() {
         return
     fi
     timer_rec
-    say "Applied at $(now); automatic rollback at $TIMER_AT (${ROLLBACK_AFTER}s after arming) unless accepted ($TIMER_ID)"
+    say "Applied at $(now); automatic rollback at $TIMER_AT (${ROLLBACK_AFTER}s after arming) unless accepted ($(timer_name))"
 }
 
 # True while a detached apply has started and not yet written apply.exit: its
@@ -1009,7 +1015,7 @@ extend() {
     disarm "$_old" ||
         { err "previous timer still active: $_old still rolls back at ${_old_at:-its original time}"; return; }
     timer_rec
-    say "PASS extended: automatic rollback at $TIMER_AT unless accepted ($TIMER_ID)"
+    say "PASS extended: automatic rollback at $TIMER_AT unless accepted ($(timer_name))"
 }
 
 accept() { # [by: user (default) or expiry]
@@ -1139,7 +1145,7 @@ boot() {
         timer_rec
         arm "$ROLLBACK_AFTER" $((TIMER_GEN + 1)) || return
         timer_rec
-        say "PASS boot: re-armed after reboot; automatic rollback at $TIMER_AT unless accepted ($TIMER_ID)"
+        say "PASS boot: re-armed after reboot; automatic rollback at $TIMER_AT unless accepted ($(timer_name))"
         return 0
     fi
     rollback

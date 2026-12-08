@@ -1,6 +1,6 @@
 {
   "name": "da-skills",
-  "version": "0.12.2",
+  "version": "0.12.3",
   "description": "Agent skills for operating live systems: staged-change applies host changes as transactions with a timed rollback and explicit acceptance.",
   "author": {
     "name": "Davide Alberani",
