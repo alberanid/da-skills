@@ -652,6 +652,11 @@ check() {
     say "PASS preflight: $(count_files) files match their reviewed base, $VALIDATED validated, $_nunits units active"
 }
 
+# True when file $1 holds a NUL byte: removing NULs changes its hash.
+binary() {
+    [ "$(tr -d '\000' <"$1" | sha256sum)" != "$(sha256sum <"$1")" ]
+}
+
 diff_file() { # live src mode owner group base validator
     [ -f "$ROOT/$2" ] || { problem "staged file missing: $2"; return 0; }
     _from=$1 _lines=
@@ -671,6 +676,12 @@ EOF
         case " $SECRET_FILES " in
             *" $1 "*) _lines="$_lines$1: content differs (secret: not shown)$NL" ;;
             *)
+                if binary "$ROOT/$2" || { [ -n "$_osha" ] && binary "$1"; }; then
+                    _lines="${_lines}Binary files $_from and $1 (staged) differ$NL"
+                    DIFFER=$((DIFFER + 1))
+                    printf '%s' "$_lines"
+                    return 0
+                fi
                 command -v diff >/dev/null 2>&1 || { problem "diff not installed: cannot show $1"; return 0; }
                 _out=$(diff -u -L "$_from" -L "$1 (staged)" "$_from" "$ROOT/$2")
                 [ $? -le 1 ] || { problem "diff failed: $1"; return 0; }

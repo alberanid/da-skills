@@ -1,6 +1,6 @@
 # Plan
 
-Open work for the `staged-change` skill, as of 2026-12-08 (plugin 0.11.0). It
+Open work for the `staged-change` skill, as of 2026-12-08 (plugin 0.11.1). It
 covers ideas raised during development and not yet implemented, problems
 found along the way, and what is still untested. Each entry says why it
 matters and where it touches. Every behaviour change lands in both templates,
@@ -13,13 +13,6 @@ in a contract test and in a version bump (see [AGENTS.md](AGENTS.md)).
   reverse). A group file listing the transactions, with one `--accept` and
   one reverse-order rollback, would remove the manual bookkeeping. Low
   priority until a real change needs it.
-
-## Consistency
-
-- **Binary files in `--diff`.** `deploy.py` prints `Binary files <live> and
-  <live> (staged) differ`, as GNU `diff` does; BusyBox `diff` names the real
-  paths (`Files <a> and <b> differ`). Detect NUL bytes in `deploy.sh` and
-  print the `deploy.py` line, so the two variants match exactly.
 
 ## Testing
 

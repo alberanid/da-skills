@@ -1017,6 +1017,17 @@ class Shared:
             self.ok('--apply')
             self.assertEqual(self.ok('--diff'), 'PASS diff: 0 of 2 files differ\n')
 
+        def test_diff_names_binary_files(self):
+            self.stage()
+            (self.root / 'app.conf').write_bytes(b'new\0\n')
+            out = self.ok('--diff')
+            self.assertIn(f'{self.live}: mode 0640 -> 0644\n'
+                          f'Binary files {self.live} and {self.live} (staged) differ\n', out)
+            self.live.write_bytes(b'\0old\n')
+            (self.root / 'app.conf').write_bytes(b'new\n')
+            self.assertIn(f'Binary files {self.live} and {self.live} (staged) differ\n',
+                          self.ok('--diff'))
+
         def test_numeric_owner_and_group_match_by_id(self):
             self.cfg.update(owner=str(os.getuid()), group=str(os.getgid()))
             self.assertNotIn(' owner ', self.ok('--diff'))

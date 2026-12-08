@@ -80,7 +80,7 @@ status.
 as it is now: mode, owner and group changes, `new file` for a file that does
 not exist yet, then a unified diff from the live content to the staged one
 (`diff -u` in `deploy.sh`, the same format from `difflib` in `deploy.py`; a
-binary file gets one line). It ends on `PASS diff: <n> of <m> files differ`.
+file with a NUL byte gets one line, `Binary files <live> and <live> (staged) differ`). It ends on `PASS diff: <n> of <m> files differ`.
 Like `--check` it is read-only, takes no lock and runs from the staging
 directory, without root where the live files are readable. It does not check
 drift against `base`: `--check` does. A file marked `secret` gets
