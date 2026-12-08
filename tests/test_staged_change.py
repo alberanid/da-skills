@@ -52,6 +52,13 @@ stop)
     [ ! -e "$STUB_STATE/stuck-${2%.timer}" ] || exit 0
     rm -f "$STUB_STATE/armed-${2%.timer}" ;;
 show) cat "$STUB_STATE/start-$2" 2>/dev/null || echo 12345 ;;
+is-enabled)
+    [ -e "$STUB_STATE/enabled-$2" ] || { echo not-found; exit 1; }
+    cat "$STUB_STATE/enabled-$2"
+    [ "$(cat "$STUB_STATE/enabled-$2")" = enabled ] ;;
+enable | disable)
+    [ ! -e "$STUB_STATE/fail-$1-$2" ] || { echo "Failed to $1 unit" >&2; exit 1; }
+    echo "$1d" >"$STUB_STATE/enabled-$2" ;;
 restart)
     n=$(cat "$STUB_STATE/start-$2" 2>/dev/null || echo 12345)
     echo $((n + 1)) >"$STUB_STATE/start-$2" ;;
@@ -91,6 +98,17 @@ if [ -e "$STUB_STATE/no-linger" ]; then echo no; else echo yes; fi
 STUB_LOGGER = r'''#!/bin/sh
 [ "$1 $3" = '-t -p' ] || { echo "logger: unexpected arguments: $*" >&2; exit 1; }
 echo "$2 $4 $5" >>"$STUB_STATE/syslog"
+'''
+
+STUB_SYSCTL = r'''#!/bin/sh
+echo "sysctl $*" >>"$STUB_STATE/calls"
+case $1 in
+-n) [ -e "$STUB_STATE/sysctl-$2" ] || { echo "sysctl: unknown key '$2'" >&2; exit 255; }
+    cat "$STUB_STATE/sysctl-$2" ;;
+-w) key=${2%%=*}
+    [ -e "$STUB_STATE/sysctl-$key" ] || { echo "sysctl: unknown key '$key'" >&2; exit 255; }
+    printf '%s\n' "${2#*=}" | tr ' ' '\t' >"$STUB_STATE/sysctl-$key" ;;
+esac
 '''
 
 STUB_ALERT = r'''#!/bin/sh
@@ -148,6 +166,9 @@ class PythonVariant(Variant):
             f"STAGE_OUT = {cfg['stage_out']!r}",
             f"FILES = {files!r}",
             f"RELOAD = {cfg['reload']!r}",
+            f"ENABLE = {cfg['enable']!r}",
+            f"DISABLE = {cfg['disable']!r}",
+            f"SYSCTL = {cfg['sysctl']!r}",
             f"UNITS = {cfg['units']!r}",
             f"PROTECTED_PATHS = {cfg['protected_paths']!r}",
             f"PROTECTED_UNITS = {cfg['protected_units']!r}",
@@ -203,6 +224,9 @@ class ShVariant(Variant):
             f"UNITS={q(' '.join(cfg['units']))}",
             f"PROTECTED_PATHS={q(' '.join(cfg['protected_paths']))}",
             f"PROTECTED_UNITS={q(' '.join(cfg['protected_units']))}",
+            f"ENABLE={q(' '.join(cfg['enable']))}",
+            f"DISABLE={q(' '.join(cfg['disable']))}",
+            f"SYSCTL={q(chr(10).join(['', *(f'{k} {v}' for k, v in cfg['sysctl'].items()), '']))}",
             f'reload() {{ {reload}; }}',
             (f'probes() {{ printf "answer %s\\n" "$(cat {q(probe)})"; }}' if probe
              else 'probes() { :; }'),
@@ -248,7 +272,8 @@ class Shared:
             self.bin.mkdir()
             for name, body in [('systemctl', STUB_SYSTEMCTL), ('systemd-run', STUB_SYSTEMD_RUN),
                                ('checkconf', STUB_CHECKCONF), ('loginctl', STUB_LOGINCTL),
-                               ('logger', STUB_LOGGER), ('alert', STUB_ALERT)]:
+                               ('logger', STUB_LOGGER), ('alert', STUB_ALERT),
+                               ('sysctl', STUB_SYSCTL)]:
                 (self.bin / name).write_text(body)
                 (self.bin / name).chmod(0o755)
             if isinstance(self.variant, BusyBoxVariant):
@@ -276,7 +301,7 @@ class Shared:
                           (str(self.dropin), 'unit.conf', 0o644, '')],
                 'reload': [['systemctl', 'daemon-reload'], ['systemctl', 'restart', 'app']],
                 'units': ['app.service'], 'protected_paths': [str(self.protected)],
-                'protected_units': ['ssh.service'],
+                'protected_units': ['ssh.service'], 'enable': [], 'disable': [], 'sysctl': {},
             }
 
         def tearDown(self):
@@ -845,6 +870,83 @@ class Shared:
             self.ok('--apply')
             self.ok('--accept')
             self.assertEqual(self.syslog(), [])
+
+        # --- enablement and sysctl ------------------------------------------------
+
+        def enabled(self, unit):
+            path = self.state / f'enabled-{unit}'
+            return path.read_text().strip() if path.exists() else 'not-found'
+
+        def kernel(self, key):
+            return (self.state / f'sysctl-{key}').read_text().split()
+
+        def with_steps(self):
+            """A change that enables a new timer, disables a unit and sets two sysctls."""
+            (self.state / 'enabled-old.service').write_text('enabled\n')
+            (self.state / 'sysctl-vm.swappiness').write_text('60\n')
+            (self.state / 'sysctl-net.ipv4.ip_local_port_range').write_text('32768\t60999\n')
+            self.cfg.update(enable=['new.timer'], disable=['old.service'],
+                            sysctl={'vm.swappiness': '10',
+                                    'net.ipv4.ip_local_port_range': '1024 65000'})
+
+        def test_steps_are_applied_verified_and_rolled_back(self):
+            self.with_steps()
+            out = self.ok('--diff')
+            self.assertIn('new.timer: not-found -> enabled\n', out)
+            self.assertIn('old.service: enabled -> disabled\n', out)
+            self.assertIn('sysctl vm.swappiness: 60 -> 10\n', out)
+            self.assertIn('sysctl net.ipv4.ip_local_port_range: 32768 60999 -> 1024 65000\n', out)
+            self.ok('--apply')
+            self.assertEqual((self.enabled('new.timer'), self.enabled('old.service')),
+                             ('enabled', 'disabled'))
+            self.assertEqual(self.kernel('vm.swappiness'), ['10'])
+            self.assertEqual(self.kernel('net.ipv4.ip_local_port_range'), ['1024', '65000'])
+            before = self.marker('before.json')
+            self.assertEqual(before['enablement'], {'new.timer': 'not-found',
+                                                    'old.service': 'enabled'})
+            self.assertEqual(before['sysctl'], {'vm.swappiness': '60',
+                                                'net.ipv4.ip_local_port_range': '32768 60999'})
+            self.assertTrue(self.ok('--diff').endswith('PASS diff: 0 of 2 files differ\n'))
+            calls = self.calls()
+            self.assertLess(calls.index('systemctl enable new.timer'),
+                            calls.index('systemctl restart app'))
+            self.ok('--rollback')
+            self.assertEqual((self.enabled('new.timer'), self.enabled('old.service')),
+                             ('disabled', 'enabled'))
+            self.assertEqual(self.kernel('vm.swappiness'), ['60'])
+            self.assertEqual(self.kernel('net.ipv4.ip_local_port_range'), ['32768', '60999'])
+
+        def test_changed_step_fails_verify(self):
+            self.with_steps()
+            self.ok('--apply')
+            (self.state / 'sysctl-vm.swappiness').write_text('30\n')
+            self.fails('--verify', 'sysctl vm.swappiness is 30, expected 10')
+            (self.state / 'sysctl-vm.swappiness').write_text('10\n')
+            (self.state / 'enabled-new.timer').write_text('disabled\n')
+            self.fails('--verify', 'unit disabled, expected enabled: new.timer')
+
+        def test_failed_step_rolls_back_everything(self):
+            self.with_steps()
+            (self.state / 'fail-disable-old.service').touch()
+            out = self.fails('--apply', 'systemctl disable old.service')
+            self.assertIn('PASS rolled back', out)
+            self.assertEqual(self.live.read_bytes(), b'old\n')
+            self.assertEqual(self.kernel('vm.swappiness'), ['60'])
+            self.assertEqual(self.enabled('new.timer'), 'disabled')  # enabled, then undone
+            self.assertEqual(self.enabled('old.service'), 'enabled')
+
+        def test_steps_are_checked_before_arming(self):
+            self.with_steps()
+            (self.state / 'enabled-old.service').write_text('masked\n')
+            self.cfg['sysctl']['vm.no_such_key'] = '1'
+            out = self.fails('--apply', 'enablement masked, not enabled or disabled: old.service')
+            self.assertIn('unknown sysctl key: vm.no_such_key', out)
+            self.assertFalse(self.armed())
+
+        def test_sysctl_needs_system_scope(self):
+            self.with_steps()
+            self.cfg['scope'] = 'user'
+            self.fails('--check', 'SYSCTL needs system scope')
 
         # --- rollback notification -----------------------------------------------
 

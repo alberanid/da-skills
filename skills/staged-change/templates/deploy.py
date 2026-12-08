@@ -92,6 +92,16 @@ RELOAD = [
     # ['systemctl', 'restart', 'example.service'],
 ]
 ROLLBACK_RELOAD = None     # a different list when RELOAD does not fit the restore
+# Units the change enables or disables (`systemctl enable`/`disable` after the
+# file installs, before RELOAD); rollback restores the recorded is-enabled
+# state. Only units that are enabled, disabled or (ENABLE: installed by FILES)
+# not found yet.
+ENABLE = []                # e.g. ['example.timer']
+DISABLE = []
+# Runtime sysctl values, set with `sysctl -w` after the file installs; rollback
+# sets the recorded values back (deleting a sysctl.d file does not). Persist
+# them with a sysctl.d file in FILES. System scope only.
+SYSCTL = {}                # e.g. {'vm.swappiness': '10'}
 UNITS = []                 # must be active before and after (waited for)
 PROTECTED_PATHS = []       # other files that must keep content, mode, owner
 PROTECTED_UNITS = []       # units that must not restart (start timestamp kept)
@@ -220,6 +230,16 @@ def meta_changes(path, spec):
             'group': str(spec['group'])}
     return [(key, have[key][0], want[key]) for key in ('mode', 'owner', 'group')
             if want[key] not in have[key]]
+
+
+def enablement(unit):
+    """`systemctl is-enabled`; 'not-found' for a unit without a unit file."""
+    return systemctl('is-enabled', unit) or 'not-found'
+
+
+def sysctl(key):
+    """The running value, blanks normalized (multi-value keys print tabs)."""
+    return ' '.join(run('sysctl', '-n', key).split())
 
 
 def wait_for(probe, what, timeout=30, interval=0.5):
@@ -449,6 +469,18 @@ def preflight():
             problems.append('unit not active: ' + unit)
     if SCOPE == 'user':
         problems += user_scope_problems()
+    for unit in ENABLE + DISABLE:
+        state = enablement(unit)
+        if state not in ('enabled', 'disabled', 'not-found') or (
+                unit in DISABLE and state == 'not-found'):
+            problems.append(f'enablement {state}, not enabled or disabled: {unit}')
+    if SYSCTL and SCOPE == 'user':
+        problems.append('SYSCTL needs system scope')
+    for key in SYSCTL:
+        try:
+            sysctl(key)
+        except (Fail, OSError):
+            problems.append('unknown sysctl key: ' + key)
     if ON_EXPIRY == 'verify' and not probes():
         problems.append('ON_EXPIRY=verify needs probes(): verify would accept on file '
                         'hashes alone')
@@ -508,6 +540,15 @@ def diff():
         if lines:
             differ += 1
             print('\n'.join(lines))
+    for unit, want in [(u, 'enabled') for u in ENABLE] + [(u, 'disabled') for u in DISABLE]:
+        if enablement(unit) != want:
+            print(f'{unit}: {enablement(unit)} -> {want}')
+    for key, value in SYSCTL.items():
+        try:
+            if sysctl(key) != ' '.join(str(value).split()):
+                print(f'sysctl {key}: {sysctl(key)} -> {value}')
+        except (Fail, OSError):
+            problems.append('unknown sysctl key: ' + key)
     if problems:
         raise Fail('; '.join(problems))
     say(f'PASS diff: {differ} of {len(FILES)} files differ')
@@ -519,6 +560,12 @@ def verify():
         if (not Path(live).is_file() or sha(live) != sha(ROOT / spec['src'])
                 or meta_changes(live, spec)):
             raise Fail('live file does not match staged content/mode/owner: ' + live)
+    for unit, want in [(u, 'enabled') for u in ENABLE] + [(u, 'disabled') for u in DISABLE]:
+        if enablement(unit) != want:
+            raise Fail(f'unit {enablement(unit)}, expected {want}: {unit}')
+    for key, value in SYSCTL.items():
+        if sysctl(key) != ' '.join(str(value).split()):
+            raise Fail(f'sysctl {key} is {sysctl(key)}, expected {value}')
     wait_active(UNITS)
     diff = invariant_changes(before)
     if diff:
@@ -548,6 +595,8 @@ def apply():
             previous[live] = None
     created = sorted({str(d) for live in FILES for d in missing_parents(Path(live))}, key=len)
     save('before.json', {'at': now(), 'previous': previous, 'created_dirs': created,
+                         'enablement': {u: enablement(u) for u in ENABLE + DISABLE},
+                         'sysctl': {k: sysctl(k) for k in SYSCTL},
                          'invariants': invariants(), 'boot_id': boot_id()})
     try:  # the dead-man's switch goes in before the first write
         timer = arm(ROLLBACK_AFTER, 0)
@@ -572,6 +621,12 @@ def apply():
         for live, spec in FILES.items():
             _write_atomic(Path(live), (ROOT / spec['src']).read_bytes(), spec['mode'],
                           (_uid(spec['owner']), _gid(spec['group'])))
+        for key, value in SYSCTL.items():
+            run('sysctl', '-w', f'{key}={value}')
+        for unit in ENABLE:
+            systemctl('enable', unit, check=True)
+        for unit in DISABLE:
+            systemctl('disable', unit, check=True)
         for command in RELOAD:
             run(*command)
         verify()
@@ -678,6 +733,13 @@ def rollback():
         current = sha(live) if Path(live).is_file() else None
         if current not in {sha(ROOT / spec['src']), previous and previous['sha256']}:
             raise Fail('changed outside this transaction, nothing restored: ' + live)
+    # The inverse order of apply: enablement while the unit files are still
+    # there to disable, then sysctl, then the files.
+    for unit, state in before.get('enablement', {}).items():
+        if enablement(unit) != state:
+            systemctl('enable' if state == 'enabled' else 'disable', unit, check=True)
+    for key, value in before.get('sysctl', {}).items():
+        run('sysctl', '-w', f'{key}={value}')
     for live in FILES:
         previous = before['previous'][live]
         if previous is None:

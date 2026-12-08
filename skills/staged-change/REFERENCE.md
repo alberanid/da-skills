@@ -196,14 +196,33 @@ logind runs with `KillUserProcesses=yes`.
 
 ## Changes beyond file installs
 
-Add each extra effect as a step in `apply` after the file installs, with its
-inverse in `rollback`; extend `tests/test_staged_change.py` in the plugin
-repository when the step belongs in the template itself. Record its previous state in `before.json`, check it
-in `verify()`, and test both directions in a fixture.
+Two steps are built in. After the file installs and before `RELOAD`,
+`--apply` sets them in this order; `before.json` records the previous state
+(`enablement`, `sysctl`), verify checks the new one, and rollback restores
+it in the inverse order, before the files:
 
-- Unit enablement: record `systemctl is-enabled`. Apply with `enable`/`disable`.
-  Restore the recorded value.
-- Runtime state that is not in a file (sysctl, `ip rule`, `nft` sets): record
+- `SYSCTL`: runtime values, set with `sysctl -w`. Rollback sets each recorded
+  value back, which deleting or restoring a `sysctl.d` file does not do.
+  Persist the values with a `sysctl.d` file in `FILES`. System scope only;
+  values compare with blanks squeezed (`net.ipv4.ip_local_port_range`).
+- `ENABLE`/`DISABLE`: units for `systemctl enable`/`disable` (starting or
+  stopping them stays in `RELOAD`). Rollback restores the recorded
+  `is-enabled` state. Preflight accepts only units that are `enabled` or
+  `disabled`, or, in `ENABLE`, `not-found` because `FILES` installs them;
+  a `masked`, `static` or `alias` unit needs a hand-written step. Needs
+  systemd (OpenWrt `/etc/init.d/<svc> enable`, OpenRC `rc-update` are
+  hand-written).
+
+`--diff` lists their changes too (`<unit>: disabled -> enabled`,
+`sysctl <key>: 60 -> 10`).
+
+Any other effect gets a hand-written step in `apply` after the file
+installs, with its inverse in `rollback`; extend `tests/test_staged_change.py`
+in the plugin repository when the step belongs in the template itself. Record
+its previous state in `before.json`, check it in `verify()`, and test both
+directions in a fixture.
+
+- Runtime state that is not in a file (`ip rule`, `nft` sets): record
   it with the tool's JSON output (`ip -j`, `nft -j`). Persist it through a file
   in `FILES` where the system allows that.
 - Packages: pin the exact version and record the previous one. A package
@@ -235,7 +254,8 @@ when one exists.
 Use `deploy.sh`. Besides shell builtins it runs `basename cat chmod chown cp
 cut date dirname grep head id ln mkdir mktemp mv pidof rm rmdir sed
 sha256sum sleep sort stat tr uname` (`flock` when present), all BusyBox applets;
-`--diff` needs `diff`, and syslog needs `logger` (skipped without it). Builds
+`--diff` needs `diff`, `SYSCTL` needs `sysctl`, and syslog needs `logger`
+(skipped without it). Builds
 trim applets (OpenWrt; Ubuntu's 1.37 has no `nohup`), so check before staging:
 
 ```sh

@@ -84,6 +84,19 @@ SECRET_FILES=''              # live paths whose content --diff does not print
 UNITS=''                     # must be active before and after (waited for)
 PROTECTED_PATHS=''           # other files that must keep content, mode, owner
 PROTECTED_UNITS=''           # units that must not restart
+# Units the change enables or disables (systemctl enable/disable after the
+# file installs, before reload); rollback restores the recorded is-enabled
+# state. Only units that are enabled, disabled or (ENABLE: installed by FILES)
+# not found yet. Needs systemd.
+ENABLE=''
+DISABLE=''
+# Runtime sysctl values, one "key value" line each, set with sysctl -w after
+# the file installs; rollback sets the recorded values back (deleting a
+# sysctl.d file does not). Persist them with a sysctl.d file in FILES. System
+# scope only.
+#   vm.swappiness 10
+SYSCTL='
+'
 
 # Run after installing, and reload() again after restoring. Validators that
 # need the installed file (a config with includes: nft -c -f, nginx -t) go
@@ -231,6 +244,37 @@ meta_changes() {
     [ "$1" = "$_want_mode" ] || echo "mode $1 $_want_mode"
     [ "$_want_owner" = "$2" ] || [ "$_want_owner" = "$4" ] || echo "owner $2 $_want_owner"
     [ "$_want_group" = "$3" ] || [ "$_want_group" = "$5" ] || echo "group $3 $_want_group"
+}
+
+# is-enabled; not-found for a unit without a unit file.
+enablement() {
+    _en=$(sctl is-enabled "$1" 2>/dev/null </dev/null)
+    printf '%s\n' "${_en:-not-found}"
+}
+
+squeeze() {
+    printf '%s\n' "$1" | tr -s '\t ' '  '
+}
+
+# The running value, blanks squeezed (multi-value keys print tabs).
+sysctl_get() {
+    _sv=$(sysctl -n "$1" 2>/dev/null) || return 1
+    squeeze "$_sv"
+}
+
+set_sysctl() { # key value
+    _out=$(sysctl -w "$1=$2" 2>&1 </dev/null) || err "command failed: sysctl -w $1=$2: $_out"
+}
+
+# Calls "$1 key value" for every SYSCTL line; stops at the first failure.
+each_sysctl() {
+    _scb=$1
+    while read -r _key _value; do
+        [ -n "$_key" ] || continue
+        "$_scb" "$_key" "$_value" </dev/null || return 1
+    done <<EOF
+$SYSCTL
+EOF
 }
 
 js() {
@@ -559,6 +603,11 @@ pre_file() { # live src mode owner group base validator
     fi
 }
 
+pre_sysctl() { # key value
+    [ "$SCOPE" = system ] || problem "SYSCTL needs system scope: $1"
+    sysctl_get "$1" >/dev/null || problem "unknown sysctl key: $1"
+}
+
 preflight() {
     PROBLEMS=
     VALIDATED=0
@@ -567,6 +616,16 @@ preflight() {
         unit_active "$_u" || problem "unit not active: $_u"
     done
     if timer_active; then problem "rollback timer already armed: $TIMER"; fi
+    for _u in $ENABLE $DISABLE; do
+        [ "$SUP" = systemd ] || { problem "ENABLE and DISABLE need systemd: $_u"; continue; }
+        _st=$(enablement "$_u")
+        case $_st in
+            enabled | disabled) ;;
+            not-found) case " $DISABLE " in *" $_u "*) problem "enablement not-found, not enabled or disabled: $_u" ;; esac ;;
+            *) problem "enablement $_st, not enabled or disabled: $_u" ;;
+        esac
+    done
+    each_sysctl pre_sysctl
     if [ "$ON_BOOT" != off ]; then
         case $HOOK in
             none) problem "ON_BOOT needs a boot hook (systemd, $INIT_DIR/rc.common or $INIT_DIR/local.d): set ON_BOOT=off on this host (no rollback after a reboot)" ;;
@@ -624,11 +683,25 @@ EOF
     printf '%s' "$_lines"
 }
 
+diff_sysctl() { # key value
+    _cur=$(sysctl_get "$1") || { problem "unknown sysctl key: $1"; return 0; }
+    [ "$_cur" = "$(squeeze "$2")" ] || echo "sysctl $1: $_cur -> $2"
+}
+
 # --diff: what --apply would change in each file, as the file is now.
 show_diff() {
     PROBLEMS=
     DIFFER=0
     each_file diff_file
+    for _u in $ENABLE; do
+        _st=$(enablement "$_u")
+        [ "$_st" = enabled ] || echo "$_u: $_st -> enabled"
+    done
+    for _u in $DISABLE; do
+        _st=$(enablement "$_u")
+        [ "$_st" = disabled ] || echo "$_u: $_st -> disabled"
+    done
+    each_sysctl diff_sysctl
     [ -z "$PROBLEMS" ] || { err "$PROBLEMS"; return; }
     say "PASS diff: $DIFFER of $(count_files) files differ"
 }
@@ -640,10 +713,24 @@ ver_file() { # live src mode owner group base validator
     FILES_JSON="${FILES_JSON:+$FILES_JSON, }$(js "$1"): $(statjson "$1")"
 }
 
+ver_sysctl() { # key value
+    _cur=$(sysctl_get "$1")
+    [ "$_cur" = "$(squeeze "$2")" ] || err "sysctl $1 is $_cur, expected $2"
+}
+
 verify() {
     [ -f "$ROOT/before.json" ] || { err "before.json missing: this transaction was never applied"; return; }
     FILES_JSON=
     each_file ver_file || return
+    for _u in $ENABLE; do
+        _st=$(enablement "$_u")
+        [ "$_st" = enabled ] || { err "unit $_st, expected enabled: $_u"; return; }
+    done
+    for _u in $DISABLE; do
+        _st=$(enablement "$_u")
+        [ "$_st" = disabled ] || { err "unit $_st, expected disabled: $_u"; return; }
+    done
+    each_sysctl ver_sysctl || return
     wait_units || return
     _diff=$(invariant_changes)
     [ -z "$_diff" ] || { err "invariants changed: $_diff"; return; }
@@ -674,12 +761,25 @@ install_file() { # live src mode owner group base validator
     put "$ROOT/$2" "$1" "$3" "$4" "$5" || err "cannot install $1"
 }
 
+rec_sysctl() { # key value
+    _cur=$(sysctl_get "$1") || { err "unknown sysctl key: $1"; return; }
+    echo "$1 $_cur" >>"$ROOT/previous/sysctl"
+    SC_JSON="${SC_JSON:+$SC_JSON, }$(js "$1"): $(js "$_cur")"
+}
+
 install_all() {
     while IFS= read -r _dir; do
         [ -n "$_dir" ] || continue
         mkdir -m 755 "$_dir" && chmod 755 "$_dir" || { err "cannot create $_dir"; return; }
     done <"$ROOT/previous/created_dirs"
     each_file install_file || return
+    each_sysctl set_sysctl || return
+    for _u in $ENABLE; do
+        _out=$(sctl enable "$_u" 2>&1 </dev/null) || { err "command failed: systemctl enable $_u: $_out"; return; }
+    done
+    for _u in $DISABLE; do
+        _out=$(sctl disable "$_u" 2>&1 </dev/null) || { err "command failed: systemctl disable $_u: $_out"; return; }
+    done
     _out=$(reload 2>&1) || { err "reload failed: $_out"; return; }
     verify
 }
@@ -701,9 +801,19 @@ apply() {
     while IFS= read -r _dir; do
         _dirs=${_dirs:+$_dirs, }$(js "$_dir")
     done <"$ROOT/previous/created_dirs"
+    : >"$ROOT/previous/enablement"
+    _en_json=
+    for _u in $ENABLE $DISABLE; do
+        _st=$(enablement "$_u")
+        echo "$_u $_st" >>"$ROOT/previous/enablement"
+        _en_json="${_en_json:+$_en_json, }$(js "$_u"): $(js "$_st")"
+    done
+    : >"$ROOT/previous/sysctl"
+    SC_JSON=
+    each_sysctl rec_sysctl || return
     invariants >"$ROOT/invariants.before"
     boot_id >"$ROOT/boot_id"
-    save before.json "{\"at\": $(js "$(now)"), \"previous\": {$PREV_JSON}, \"created_dirs\": [$_dirs], \"boot_id\": $(js "$(cat "$ROOT/boot_id")")}" || return
+    save before.json "{\"at\": $(js "$(now)"), \"previous\": {$PREV_JSON}, \"created_dirs\": [$_dirs], \"enablement\": {$_en_json}, \"sysctl\": {$SC_JSON}, \"boot_id\": $(js "$(cat "$ROOT/boot_id")")}" || return
     # The dead-man's switch goes in before the first write.
     if ! arm "$ROLLBACK_AFTER" 0; then
         _e=$ERR
@@ -851,6 +961,16 @@ rollback() {
     # Restore only what this transaction wrote: a third version is someone's
     # manual fix, and overwriting it would be worse than leaving it.
     each_file rb_check || return
+    # The inverse order of apply: enablement while the unit files are still
+    # there to disable, then sysctl, then the files.
+    while read -r _u _st; do
+        [ -n "$_u" ] && [ "$(enablement "$_u")" != "$_st" ] || continue
+        if [ "$_st" = enabled ]; then _verb=enable; else _verb=disable; fi
+        _out=$(sctl "$_verb" "$_u" 2>&1 </dev/null) || { err "command failed: systemctl $_verb $_u: $_out"; return; }
+    done <"$ROOT/previous/enablement"
+    while read -r _key _value; do
+        [ -z "$_key" ] || set_sysctl "$_key" "$_value" || return
+    done <"$ROOT/previous/sysctl"
     each_file rb_restore || return
     sort -r "$ROOT/previous/created_dirs" | while IFS= read -r _dir; do
         rmdir "$_dir" 2>/dev/null || true # not empty: something else uses it now

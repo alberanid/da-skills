@@ -54,9 +54,11 @@ owns and their `systemctl --user` units, no root).
    decide whether the change worked. Where the project has an alert channel
    (ntfy, a webhook), call it from `on_rollback`, so that a rollback by the
    timer or at boot reaches someone. Leave the machinery below the block
-   unchanged. A change that is more than file installs (enabling a unit,
-   sysctl, a package) gets an extra step and its inverse: see
-   [REFERENCE.md](REFERENCE.md).
+   unchanged. A change that is more than file installs: put runtime sysctl
+   values in `SYSCTL` and unit enablement in `ENABLE`/`DISABLE`, which
+   rollback restores (removing a `sysctl.d` file does not reset the running
+   value); anything else (a package, `ip rule`) gets a hand-written step and
+   its inverse: see [REFERENCE.md](REFERENCE.md#changes-beyond-file-installs).
 4. Copy [templates/run.sh](templates/run.sh) and set its paths, `B` and `SCRIPT`. Set
    `STAGE_OUT` to `<stage>/out` so the evidence is readable without root.
 5. Copy the script, `run.sh` and the staged files into the staging directory.
