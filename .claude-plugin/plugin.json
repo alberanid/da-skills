@@ -1,0 +1,12 @@
+{
+  "name": "da-skills",
+  "version": "0.1.0",
+  "description": "Agent skills for operating live systems: staged-change applies host changes as transactions with a timed rollback and explicit acceptance.",
+  "author": {
+    "name": "Davide Alberani",
+    "url": "https://github.com/alberanid"
+  },
+  "repository": "https://github.com/alberanid/da-skills",
+  "license": "Apache-2.0",
+  "keywords": ["operations", "sysadmin", "rollback", "change-management"]
+}

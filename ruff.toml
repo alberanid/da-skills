@@ -1,0 +1,6 @@
+# Templates run on target hosts with older interpreters: keep py39 syntax.
+target-version = "py39"
+line-length = 100
+
+[lint]
+select = ["E", "F", "W", "I", "B", "UP", "PLW", "BLE", "S110"]

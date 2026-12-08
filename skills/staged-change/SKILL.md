@@ -1,0 +1,101 @@
+---
+name: staged-change
+description: Change a live server, router or guest through a transaction script (deploy.py --apply/--accept) that saves the originals, arms a timed rollback before the first write, verifies, and undoes everything unless accepted. Use before editing any file, unit, firewall rule or service on a running host, and when the user pastes the output of an apply, accept or rollback.
+---
+
+# staged-change
+
+A live change is a **transaction** in the spirit of Junos `commit confirmed`.
+Before the first write it arms a timed rollback, a dead-man's switch. If the
+change cuts off whoever must confirm it, the host restores itself. The states
+are **staged → applied → read back → accepted**, or **rolled back**. Name the
+state in every report and stop wherever the next move is the user's. The
+project's own rules (its `CLAUDE.md`/`AGENTS.md`, runbooks, plans) override
+this skill where they differ.
+
+Pick a short `<name>` and one UTC `<stamp>` (`date -u +%Y%m%dT%H%M%SZ`) and use
+them in every path: the transaction directory `/root/.backups/<name>-<stamp>/`
+on the host (the rollback copy and evidence, kept), and the staging directory
+`~<user>/<name>-stage/` (deleted after acceptance).
+
+## 1. Stage
+
+1. Read the live state read-only: every file the change touches, its units, and
+   the function it serves. Write down the **invariants**: other files, services
+   that must not restart, and observable behaviour (answers, routes, listening
+   sockets) that must come out unchanged.
+2. Build the new files locally and show the diff against live.
+3. Copy [templates/deploy.py](templates/deploy.py) and fill in its config block.
+   `FILES` holds each file's mode/owner and the `base`: a sha256 prefix of
+   the live file you diffed against. That prefix is the **drift** guard.
+   `RELOAD` puts validators before restarts. `UNITS`, `PROTECTED_PATHS` and
+   `PROTECTED_UNITS` hold the invariants. `probes()` and `check_target()`
+   decide whether the change worked. Leave the machinery below the block
+   unchanged. A change that is more than file installs (enabling a unit,
+   sysctl, a package) gets an extra step and its inverse: see
+   [REFERENCE.md](REFERENCE.md).
+4. Copy [templates/run.sh](templates/run.sh) and set its paths. Set
+   `STAGE_OUT` to `<stage>/out` so the evidence is readable without root.
+5. Copy `deploy.py`, `run.sh` and the staged files into the staging directory.
+   That is the only write to the host at this stage. Run
+   `python3 ~/<name>-stage/deploy.py --check` there without root.
+
+Done when the diff has been shown, the staging directory is complete, `--check`
+prints `PASS` (or fails only on files unreadable without root), and the apply
+command is written out.
+
+## 2. Apply
+
+The user runs it, unless they said in this session that you may. Give one
+ready-to-paste command:
+
+```sh
+! ssh -t <host> 'sudo sh ~/<name>-stage/run.sh'
+```
+
+Say which `PASS` line to expect, and that the change rolls back by itself after
+`ROLLBACK_AFTER` (default 10 min) unless accepted. Say also that if the user
+loses access, they get it back by waiting that long. The timer stays even for a
+one-line change. Size the window to the read-back, not to the change.
+
+## 3. Read back
+
+Verify from your side with read-only commands. The script's `PASS` only proves
+what the host sees of itself. Check `out/verified.json`, the hashes, modes and
+unit state. Then test the function the change is for **from where it matters**:
+another network segment, the VPN, the public side, a real client.
+
+If a check fails or differs from the staged intent, and apply already failed,
+it has rolled back on its own. Otherwise let the timer fire, or give the
+`--rollback` command. Diagnose afterwards, then stage a new transaction:
+transactions are single use.
+
+Done when the target function and every invariant are confirmed from outside
+the host, or the failure is reported together with the rollback state.
+
+## 4. Accept
+
+```sh
+! ssh -t <host> 'sudo python3 /root/.backups/<name>-<stamp>/deploy.py --accept'
+```
+
+Then confirm from your side, without root: `out/ACCEPTED.json` exists,
+`systemctl is-active <name>-<stamp>-rollback.timer` reports `inactive`, and the
+live files still match. A change that only proves itself after a reboot or a
+natural renewal (DHCP lease, RA, PPP reconnect, certificate renewal) is
+accepted with that test listed as open.
+
+## 5. Record
+
+Follow the project's record-keeping rules. Update its copies of the
+configuration from the read-back state, not from the staged intent. Record
+dated evidence: what was verified, from where, and what remains untested.
+Point to the transaction directory as the rollback copy. Give the command that
+removes the staging directory.
+
+Done when the project's records match the accepted live state, and the report
+lists what remains untested.
+
+[REFERENCE.md](REFERENCE.md) covers changes the template lacks, hosts without
+systemd or Python, changes that can cut the SSH session, several transactions
+at once, rolling back an accepted change, and the failure modes.

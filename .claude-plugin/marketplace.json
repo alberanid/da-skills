@@ -1,0 +1,17 @@
+{
+  "$schema": "https://anthropic.com/claude-code/marketplace.schema.json",
+  "name": "da-skills",
+  "description": "Davide Alberani's agent skills.",
+  "owner": {
+    "name": "Davide Alberani",
+    "url": "https://github.com/alberanid"
+  },
+  "plugins": [
+    {
+      "name": "da-skills",
+      "description": "Agent skills for operating live systems: staged-change applies host changes as transactions with a timed rollback and explicit acceptance.",
+      "source": "./",
+      "category": "productivity"
+    }
+  ]
+}
