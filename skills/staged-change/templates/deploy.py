@@ -72,10 +72,10 @@ BOOT_UNIT_DIR = None       # None: /etc/systemd/system, or ~/.config/systemd/use
 # Evidence copies (before/verified/ACCEPTED/ROLLED_BACK.json) for read-back
 # without root, owned by the staging directory's owner. None disables them.
 STAGE_OUT = None           # e.g. Path('/home/<user>/<name>-stage/out')
-# Live path -> staged file next to this script, its mode/owner/group, and
-# 'base': a sha256 prefix (>= 12 hex) of the live file the change was reviewed
-# against, or '' when the file must not exist yet. A mismatch is drift: the
-# apply is refused before anything changes. Optional 'validate': a syntax
+# Live path -> staged file next to this script, its mode/owner/group (names
+# or numeric ids), and 'base': a sha256 prefix (>= 12 hex) of the live file the
+# change was reviewed against, or '' when the file must not exist yet. A
+# mismatch is drift: the apply is refused before anything changes. Optional 'validate': a syntax
 # check run on the staged copy by --check and by --apply before arming; '%s'
 # in an argument becomes the staged file's path. Non-zero refuses the apply.
 # Optional 'secret': True: --diff names the file but prints none of its content.
@@ -173,10 +173,12 @@ def _name(table, key):
 
 
 def _uid(name):
+    name = str(name)
     return int(name) if name.isdigit() else pwd.getpwnam(name).pw_uid
 
 
 def _gid(name):
+    name = str(name)
     return int(name) if name.isdigit() else grp.getgrnam(name).gr_gid
 
 
@@ -184,6 +186,19 @@ def stat_of(path):
     st = Path(path).stat()
     return {'sha256': sha(path), 'mode': f'{st.st_mode & 0o7777:04o}',
             'owner': _name(pwd.getpwuid, st.st_uid), 'group': _name(grp.getgrgid, st.st_gid)}
+
+
+def meta_changes(path, spec):
+    """(field, live, staged) for each of mode, owner, group that differs from
+    spec. Owner and group match by name or by numeric id."""
+    st = Path(path).stat()
+    have = {'mode': (f'{st.st_mode & 0o7777:04o}',),
+            'owner': (_name(pwd.getpwuid, st.st_uid), str(st.st_uid)),
+            'group': (_name(grp.getgrgid, st.st_gid), str(st.st_gid))}
+    want = {'mode': f"{spec['mode']:04o}", 'owner': str(spec['owner']),
+            'group': str(spec['group'])}
+    return [(key, have[key][0], want[key]) for key in ('mode', 'owner', 'group')
+            if want[key] not in have[key]]
 
 
 def wait_for(probe, what, timeout=30, interval=0.5):
@@ -373,7 +388,8 @@ def validate(live, spec):
 def user_scope_problems():
     me = pwd.getpwuid(os.geteuid()).pw_name
     problems = [f'user scope installs files owned by {me} only: {live}'
-                for live, spec in FILES.items() if spec['owner'] not in (me, str(os.geteuid()))]
+                for live, spec in FILES.items()
+                if str(spec['owner']) not in (me, str(os.geteuid()))]
     try:
         linger = run('loginctl', 'show-user', me, '-p', 'Linger', '--value', check=False)
     except OSError:
@@ -453,20 +469,19 @@ def diff():
         if not staged.is_file():
             problems.append('staged file missing: ' + spec['src'])
             continue
-        want = {'mode': f"{spec['mode']:04o}", 'owner': spec['owner'], 'group': spec['group']}
-        old = have = None
+        old = None
         try:
             if Path(live).exists():
-                old, have = Path(live).read_bytes(), stat_of(live)
+                old = Path(live).read_bytes()
         except PermissionError:
             problems.append('unreadable without root: ' + live)
             continue
         new = staged.read_bytes()
-        if have is None:
-            lines = [f"{live}: new file, mode {want['mode']} {want['owner']}:{want['group']}"]
+        if old is None:
+            lines = [f"{live}: new file, mode {spec['mode']:04o} {spec['owner']}:{spec['group']}"]
         else:
-            lines = [f'{live}: {key} {have[key]} -> {want[key]}'
-                     for key in ('mode', 'owner', 'group') if have[key] != want[key]]
+            lines = [f'{live}: {key} {was} -> {will}'
+                     for key, was, will in meta_changes(live, spec)]
         if old != new:
             lines += content_diff(live, old, new, spec.get('secret'))
         if lines:
@@ -480,9 +495,8 @@ def diff():
 def verify():
     before = load('before.json')
     for live, spec in FILES.items():
-        want = {'sha256': sha(ROOT / spec['src']), 'mode': f"{spec['mode']:04o}",
-                'owner': spec['owner'], 'group': spec['group']}
-        if not Path(live).is_file() or stat_of(live) != want:
+        if (not Path(live).is_file() or sha(live) != sha(ROOT / spec['src'])
+                or meta_changes(live, spec)):
             raise Fail('live file does not match staged content/mode/owner: ' + live)
     wait_active(UNITS)
     diff = invariant_changes(before)

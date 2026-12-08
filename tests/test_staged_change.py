@@ -121,7 +121,7 @@ class PythonVariant(Variant):
     def render(self, cfg):
         files = {}
         for live, src, mode, base, *validate in cfg['files']:
-            files[live] = {'src': src, 'mode': mode, 'owner': cfg['owner'], 'group': GROUP,
+            files[live] = {'src': src, 'mode': mode, 'owner': cfg['owner'], 'group': cfg['group'],
                            'base': base}
             if validate:
                 files[live]['validate'] = validate[0]
@@ -169,7 +169,7 @@ class ShVariant(Variant):
     def render(self, cfg):
         q = shlex.quote
         lines = '\n'.join(
-            f'{live} {src} {mode:04o} {cfg["owner"]} {GROUP} {base or "-"} '
+            f'{live} {src} {mode:04o} {cfg["owner"]} {cfg["group"]} {base or "-"} '
             f'{" ".join(validate[0]) if validate else ""}'.rstrip()
             for live, src, mode, base, *validate in cfg['files'])
         reload = ' && '.join(shlex.join(c) for c in cfg['reload']) or ':'
@@ -255,7 +255,7 @@ class Shared:
                     (bbdir / applet).symlink_to(str(BUSYBOX))
                 self.variant.bbdir = str(bbdir)
             self.cfg = {
-                'host': HOST, 'scope': 'system', 'owner': OWNER,
+                'host': HOST, 'scope': 'system', 'owner': OWNER, 'group': GROUP,
                 'backup_base': str(self.backups), 'require_root': False,
                 'rollback_after': 600, 'stage_out': None, 'on_expiry': 'rollback', 'syslog': True,
                 'secret_files': [],
@@ -847,6 +847,22 @@ class Shared:
             self.assertEqual(self.calls(), [])
             self.ok('--apply')
             self.assertEqual(self.ok('--diff'), 'PASS diff: 0 of 2 files differ\n')
+
+        def test_numeric_owner_and_group_match_by_id(self):
+            self.cfg.update(owner=str(os.getuid()), group=str(os.getgid()))
+            self.assertNotIn(' owner ', self.ok('--diff'))
+            self.ok('--apply')
+            self.assertEqual(self.ok('--diff'), 'PASS diff: 0 of 2 files differ\n')
+            self.ok('--accept')
+            self.assertEqual(self.marker('verified.json')['files'][str(self.live)]['owner'], OWNER)
+
+        def test_diff_reports_owner_and_group_changes(self):
+            if os.getuid() == 0 or GROUP == 'root':
+                self.skipTest('running as root')
+            self.cfg.update(owner='0', group='root')
+            out = self.ok('--diff')
+            self.assertIn(f'{self.live}: owner {OWNER} -> 0\n', out)
+            self.assertIn(f'{self.live}: group {GROUP} -> root\n', out)
 
         def test_diff_withholds_secret_content(self):
             self.cfg['secret_files'] = [str(self.live)]

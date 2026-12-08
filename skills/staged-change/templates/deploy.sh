@@ -65,9 +65,10 @@ SUPERVISOR=auto              # systemd, none (background sleep timer) or auto
 # owner, for read-back without root. Empty disables them.
 STAGE_OUT=                   # e.g. /home/<user>/<name>-stage/out
 # One line per file: live path, staged file next to this script, mode, owner,
-# group, base, then optionally a validator. base is a sha256 prefix (>= 12
-# hex) of the live file the change was reviewed against, or - when the file
-# must not exist yet; a mismatch is drift and refuses the apply. The validator
+# group (names or numeric ids), base, then optionally a validator. base is a
+# sha256 prefix (>= 12 hex) of the live file the change was reviewed against,
+# or - when the file must not exist yet; a mismatch is drift and refuses the
+# apply. The validator
 # is a syntax check run on the staged copy by --check and by --apply before
 # arming: the rest of the line, split on blanks (no quoting), with %s replaced
 # by the staged file's path. Paths: [A-Za-z0-9._/@:+-] only.
@@ -177,12 +178,35 @@ sha() {
     printf '%s\n' "${_sha%% *}"
 }
 
-# "sha256 mode owner group", mode zero-padded to four digits.
-statof() {
-    _st=$(stat -c '%a %U %G' "$1") && _sum=$(sha "$1") || return 1
-    _mode=${_st%% *}
+# "mode owner group uid gid": mode zero-padded to four digits, an id without
+# a name as the number.
+metaof() {
+    _mt=$(stat -c '%a %U %G %u %g' "$1") || return 1
+    # shellcheck disable=SC2086 # split the stat fields
+    set -- $_mt
+    _mode=$1
     while [ ${#_mode} -lt 4 ]; do _mode=0$_mode; done
-    printf '%s %s %s\n' "$_sum" "$_mode" "${_st#* }"
+    [ "$2" != UNKNOWN ] || set -- "$1" "$4" "$3" "$4" "$5"
+    [ "$3" != UNKNOWN ] || set -- "$1" "$2" "$5" "$4" "$5"
+    printf '%s %s %s %s %s\n' "$_mode" "$2" "$3" "$4" "$5"
+}
+
+# "sha256 mode owner group"
+statof() {
+    _mt=$(metaof "$1") && _sum=$(sha "$1") || return 1
+    printf '%s %s\n' "$_sum" "${_mt% * *}"
+}
+
+# "field live staged" for each of mode, owner, group of $1 that differs from
+# mode $2, owner $3, group $4. Owner and group match by name or numeric id.
+meta_changes() {
+    _mt=$(metaof "$1") || return 1
+    _want_mode=$2 _want_owner=$3 _want_group=$4
+    # shellcheck disable=SC2086 # split "mode owner group uid gid"
+    set -- $_mt
+    [ "$1" = "$_want_mode" ] || echo "mode $1 $_want_mode"
+    [ "$_want_owner" = "$2" ] || [ "$_want_owner" = "$4" ] || echo "owner $2 $_want_owner"
+    [ "$_want_group" = "$3" ] || [ "$_want_group" = "$5" ] || echo "group $3 $_want_group"
 }
 
 js() {
@@ -511,13 +535,13 @@ diff_file() { # live src mode owner group base validator
     [ -f "$ROOT/$2" ] || { problem "staged file missing: $2"; return 0; }
     _from=$1 _lines=
     if [ -e "$1" ]; then
-        _st=$(statof "$1" 2>/dev/null) || { problem "unreadable without root: $1"; return 0; }
-        # shellcheck disable=SC2086 # split "sha256 mode owner group"
-        set -- "$@" $_st
-        _osha=$8
-        [ "$9" = "$3" ] || _lines="$_lines$1: mode $9 -> $3$NL"
-        [ "${10}" = "$4" ] || _lines="$_lines$1: owner ${10} -> $4$NL"
-        [ "${11}" = "$5" ] || _lines="$_lines$1: group ${11} -> $5$NL"
+        _osha=$(sha "$1" 2>/dev/null) && _meta=$(meta_changes "$1" "$3" "$4" "$5") ||
+            { problem "unreadable without root: $1"; return 0; }
+        while read -r _field _was _will; do
+            [ -z "$_field" ] || _lines="$_lines$1: $_field $_was -> $_will$NL"
+        done <<EOF
+$_meta
+EOF
     else
         _from=/dev/null _osha=
         _lines="$1: new file, mode $3 $4:$5$NL"
@@ -548,7 +572,8 @@ show_diff() {
 }
 
 ver_file() { # live src mode owner group base validator
-    [ -f "$1" ] && [ "$(statof "$1")" = "$(sha "$ROOT/$2") $3 $4 $5" ] ||
+    [ -f "$1" ] && [ "$(sha "$1")" = "$(sha "$ROOT/$2")" ] && _meta=$(meta_changes "$1" "$3" "$4" "$5") &&
+        [ -z "$_meta" ] ||
         { err "live file does not match staged content/mode/owner: $1"; return; }
     FILES_JSON="${FILES_JSON:+$FILES_JSON, }$(js "$1"): $(statjson "$1")"
 }

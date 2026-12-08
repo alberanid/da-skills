@@ -1,20 +1,10 @@
 # Plan
 
-Open work for the `staged-change` skill, as of 2026-12-08 (plugin 0.7.0). It
+Open work for the `staged-change` skill, as of 2026-12-08 (plugin 0.7.1). It
 covers ideas raised during development and not yet implemented, problems
 found along the way, and what is still untested. Each entry says why it
 matters and where it touches. Every behaviour change lands in both templates,
 in a contract test and in a version bump (see [AGENTS.md](AGENTS.md)).
-
-## Bugs
-
-- **A numeric `owner`/`group` never verifies.** `FILES` accepts `'0'` (the
-  install resolves digits through `_uid`/`_gid`), but `verify()` compares it
-  with the names `stat` reports (`root`). So the file is installed, verify
-  fails and the apply rolls back. Confirmed in `deploy.py`; `deploy.sh`
-  compares `stat -c %U %G` the same way. `--diff` reports a spurious owner
-  change for the same reason. Fix: resolve both sides to ids before
-  comparing (or names in both), and add a contract test with a numeric owner.
 
 ## Features
 
