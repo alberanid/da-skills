@@ -13,8 +13,14 @@ claude plugin validate --strict .
 ```
 
 `.github/workflows/checks.yml` runs the same checks on every push and pull
-request, with the tests on Python 3.9 and 3.14 and BusyBox installed. Keep the
-two in step.
+request, with the tests on Python 3.9 and 3.14 and BusyBox installed, and the
+BusyBox variant again inside an OpenWrt root filesystem (its own BusyBox,
+without `stat` or `diff`). Keep the two in step. Locally, with Docker:
+
+```sh
+docker build -t staged-change-openwrt tests/openwrt
+docker run --rm -v "$PWD:/src:ro" staged-change-openwrt
+```
 
 `evals/` holds behaviour evals (`claude plugin eval`): real prompts run
 through Claude with and without the plugin, graded on the transcript and the

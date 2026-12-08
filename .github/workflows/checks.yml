@@ -43,3 +43,15 @@ jobs:
           busybox true
       - name: contract tests
         run: pipx run uv run --no-project --python '${{ matrix.python }}' python -m unittest discover -s tests -v
+
+  openwrt:
+    # deploy.sh against a stock OpenWrt BusyBox (no stat, no diff, no systemd).
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: image
+        run: docker build -t staged-change-openwrt tests/openwrt
+      - name: contract tests on OpenWrt
+        run: docker run --rm -v "$PWD:/src:ro" staged-change-openwrt python3 -m unittest -v tests.test_staged_change.BusyBoxTest

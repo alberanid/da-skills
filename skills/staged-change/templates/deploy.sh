@@ -223,7 +223,11 @@ sha() {
 # "mode owner group uid gid": mode zero-padded to four digits, an id without
 # a name as the number.
 metaof() {
-    _mt=$(stat -c '%a %U %G %u %g' "$1") || return 1
+    if command -v stat >/dev/null 2>&1; then
+        _mt=$(stat -c '%a %U %G %u %g' "$1") || return 1
+    else
+        _mt=$(lsmeta "$1") || return 1
+    fi
     # shellcheck disable=SC2086 # split the stat fields
     set -- $_mt
     _mode=$1
@@ -231,6 +235,25 @@ metaof() {
     [ "$2" != UNKNOWN ] || set -- "$1" "$4" "$3" "$4" "$5"
     [ "$3" != UNKNOWN ] || set -- "$1" "$2" "$5" "$4" "$5"
     printf '%s %s %s %s %s\n' "$_mode" "$2" "$3" "$4" "$5"
+}
+
+# stat -c '%a %U %G %u %g' through ls -ld, for BusyBox builds without stat
+# (OpenWrt's). ls prints the number for an id without a name.
+lsmeta() {
+    _ln=$(ls -ldn "$1") && _ls=$(ls -ld "$1") || return 1
+    # shellcheck disable=SC2086 # split the ls fields
+    set -- $_ln
+    _perm=$1 _uid=$3 _gid=$4
+    # shellcheck disable=SC2086
+    set -- $_ls
+    _rest=${_perm#?} _i=0 _bits=0 _special=0
+    while [ "$_i" -lt 9 ]; do
+        _c=${_rest%"${_rest#?}"} _rest=${_rest#?}
+        case $_c in [rwxst]) _bits=$((_bits | (1 << (8 - _i)))) ;; esac
+        case $_i$_c in 2[sS]) _special=$((_special | 4)) ;; 5[sS]) _special=$((_special | 2)) ;; 8[tT]) _special=$((_special | 1)) ;; esac
+        _i=$((_i + 1))
+    done
+    printf '%o%03o %s %s %s %s\n' "$_special" "$_bits" "$3" "$4" "$_uid" "$_gid"
 }
 
 # "sha256 mode owner group"
@@ -333,7 +356,9 @@ save() { # name json
         err "evidence directory is a symlink: $STAGE_OUT"
         return
     fi
-    _own=$(stat -c %u:%g "$(dirname "$STAGE_OUT")") || { err "no staging directory for $STAGE_OUT"; return; }
+    _own=$(metaof "$(dirname "$STAGE_OUT")") || { err "no staging directory for $STAGE_OUT"; return; }
+    _own=${_own#* * * }
+    _own=${_own% *}:${_own#* }
     { [ -d "$STAGE_OUT" ] || mkdir -m 700 "$STAGE_OUT"; } && chown "$_own" "$STAGE_OUT" &&
         _tmp=$(mktemp "$STAGE_OUT/.$1.XXXXXX") && printf '%s\n' "$2" >"$_tmp" &&
         chown "$_own" "$_tmp" && chmod 600 "$_tmp" && mv -f "$_tmp" "$STAGE_OUT/$1" ||
@@ -744,10 +769,13 @@ EOF
                     printf '%s' "$_lines"
                     return 0
                 fi
-                command -v diff >/dev/null 2>&1 || { problem "diff not installed: cannot show $1"; return 0; }
-                _out=$(diff -u -L "$_from" -L "$1 (staged)" "$_from" "$ROOT/$2")
-                [ $? -le 1 ] || { problem "diff failed: $1"; return 0; }
-                _lines="$_lines$_out$NL"
+                if command -v diff >/dev/null 2>&1; then
+                    _out=$(diff -u -L "$_from" -L "$1 (staged)" "$_from" "$ROOT/$2")
+                    [ $? -le 1 ] || { problem "diff failed: $1"; return 0; }
+                    _lines="$_lines$_out$NL"
+                else # OpenWrt's BusyBox: diff a read-back copy elsewhere
+                    _lines="$_lines$1: content differs (no diff command to show it)$NL"
+                fi
                 ;;
         esac
     fi
@@ -1183,8 +1211,8 @@ guard() {
         "$BACKUP_BASE"/?*) ;;
         *) err "run from a mode-0700 transaction directory under $BACKUP_BASE"; return ;;
     esac
-    case $(stat -c %a "$ROOT") in
-        *00) ;;
+    case $(metaof "$ROOT") in
+        ?[0-7]00' '*) ;;
         *) err "run from a mode-0700 transaction directory under $BACKUP_BASE"; return ;;
     esac
 }

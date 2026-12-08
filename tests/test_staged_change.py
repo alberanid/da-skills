@@ -33,9 +33,24 @@ BUSYBOX = shutil.which('busybox')
 # Every external command deploy.sh runs; REFERENCE.md lists the same set. The
 # BusyBox variant gets these applets and nothing else, so a new dependency on a
 # trimmed build (OpenWrt, Ubuntu's busybox without nohup) fails here first.
-APPLETS = ('basename cat chmod chown cp cut date dirname grep head id ln mkdir mktemp mv pidof '
-           'rm rmdir sed sh sha256sum sleep sort stat tr uname').split()
+# stat is used when present, ls -ld otherwise (OpenWrt's BusyBox has no stat):
+# this variant goes without it.
+APPLETS = ('basename cat chmod chown cp cut date dirname grep head id ln ls mkdir mktemp mv '
+           'pidof rm rmdir sed sh sha256sum sleep sort tr uname').split()
 OPTIONAL_APPLETS = ['diff']  # --diff only; logger (syslog) is stubbed
+
+
+def busybox_applets():
+    """The applets BUSYBOX provides. Builds without --list (OpenWrt's) are probed
+    one applet at a time."""
+    listed = subprocess.run([str(BUSYBOX), '--list'], capture_output=True, text=True,
+                            check=False)
+    if listed.returncode == 0:
+        return set(listed.stdout.split())
+    return {applet for applet in APPLETS + OPTIONAL_APPLETS
+            if 'applet not found' not in subprocess.run(
+                [str(BUSYBOX), applet, '--help'], capture_output=True, text=True,
+                check=False).stderr}
 
 STUB_SYSTEMCTL = r'''#!/bin/sh
 echo "systemctl $*" >>"$STUB_STATE/calls"
@@ -281,15 +296,11 @@ class Shared:
             if isinstance(self.variant, BusyBoxVariant):
                 bbdir = base / 'busybox'
                 bbdir.mkdir()
-                built = subprocess.run([str(BUSYBOX), '--list'], capture_output=True, text=True,
-                                       check=True).stdout.split()
-                missing = sorted(set(APPLETS) - set(built))
+                built = busybox_applets()
+                missing = sorted(set(APPLETS) - built)
                 if missing:
                     self.fail(f'this busybox lacks applets deploy.sh needs: {missing}')
-                missing = sorted(set(OPTIONAL_APPLETS) - set(built))
-                if missing:
-                    self.fail(f'this busybox lacks applets the --diff tests need: {missing}')
-                for applet in APPLETS + OPTIONAL_APPLETS:
+                for applet in APPLETS + sorted(set(OPTIONAL_APPLETS) & built):
                     (bbdir / applet).symlink_to(str(BUSYBOX))
                 self.variant.bbdir = str(bbdir)
             self.cfg = {
@@ -308,8 +319,18 @@ class Shared:
             }
 
         def tearDown(self):
-            subprocess.run(['pkill', '-f', str(self.root)], check=False)
+            self.kill_leftovers()
             self.tmp.cleanup()
+
+        def kill_leftovers(self):
+            """Stop the background timers and applies a test left running."""
+            needle = str(self.backups).encode()
+            for proc in Path('/proc').iterdir():
+                try:
+                    if proc.name.isdigit() and needle in (proc / 'cmdline').read_bytes():
+                        os.kill(int(proc.name), signal.SIGTERM)
+                except OSError:
+                    pass
 
         @staticmethod
         def sha(path):
@@ -1007,7 +1028,13 @@ class Shared:
 
         # --- diff ----------------------------------------------------------------
 
+        def needs_diff(self):
+            if isinstance(self.variant, BusyBoxVariant) and not Path(self.variant.bbdir,
+                                                                     'diff').exists():
+                self.skipTest('this busybox has no diff (OpenWrt)')
+
         def test_diff_shows_what_apply_would_change(self):
+            self.needs_diff()
             live, dropin = self.live, self.dropin
             self.assertEqual(self.ok('--diff'), '\n'.join([
                 f'{live}: mode 0640 -> 0644',
@@ -1047,7 +1074,16 @@ class Shared:
             self.assertIn(f'{self.live}: owner {OWNER} -> 0\n', out)
             self.assertIn(f'{self.live}: group {GROUP} -> root\n', out)
 
+        def test_diff_without_diff_command_names_the_file(self):
+            if not isinstance(self.variant, BusyBoxVariant):
+                self.skipTest('deploy.py diffs in Python')
+            Path(self.variant.bbdir, 'diff').unlink(missing_ok=True)
+            out = self.ok('--diff')
+            self.assertIn(f'{self.live}: content differs (no diff command to show it)\n', out)
+            self.assertTrue(out.endswith('PASS diff: 2 of 2 files differ\n'), out)
+
         def test_diff_withholds_secret_content(self):
+            self.needs_diff()
             self.cfg['secret_files'] = [str(self.live)]
             out = self.ok('--diff')
             self.assertIn(f'{self.live}: content differs (secret: not shown)\n', out)

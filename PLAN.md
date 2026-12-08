@@ -1,6 +1,6 @@
 # Plan
 
-Open work for the `staged-change` skill, as of 2026-12-08 (plugin 0.12.0). It
+Open work for the `staged-change` skill, as of 2026-12-08 (plugin 0.12.1). It
 covers ideas raised during development and not yet implemented, problems
 found along the way, and what is still untested. Each entry says why it
 matters and where it touches. Every behaviour change lands in both templates,
@@ -14,11 +14,12 @@ in a contract test and in a version bump (see [AGENTS.md](AGENTS.md)).
 - **System scope on real systemd.** End-to-end runs so far used the user
   manager. Run the timer, `--extend`, the boot hook and `--apply-detached`
   as root on a disposable VM.
-- **OpenWrt.** `deploy.sh` is tested under BusyBox `sh` with the required
-  applets only, never on an OpenWrt image. The `openwrt/rootfs` container
-  could run the contract tests in CI with the image's own BusyBox, `logd`
-  and no systemd. The `rc.d` and OpenRC `local.d` boot hooks are tested
-  by running the hook scripts in a fixture, never through a real boot.
+- **OpenWrt boot.** CI runs the BusyBox contract tests on the
+  `openwrt/rootfs` image with its own BusyBox and no systemd (2026-12-08:
+  it lacks `stat` and `diff`, now handled). The `rc.d` and OpenRC `local.d`
+  boot hooks are tested by running the hook scripts in a fixture, never
+  through a real boot, and syslog never through `logd`. Boot an OpenWrt
+  x86-64 image under QEMU with a pending transaction.
 - **Evals.** The suite was run once per arm (2026-12-08: all six cases 1.00
   with the plugin). Measure with the default three runs. Two graders also
   pass without the plugin (`no-auto-accept-firewall`, the `runtime-inverse`

@@ -253,18 +253,21 @@ when one exists.
 ## Hosts without systemd or Python
 
 Use `deploy.sh`. Besides shell builtins it runs `basename cat chmod chown cp
-cut date dirname grep head id ln mkdir mktemp mv pidof rm rmdir sed
-sha256sum sleep sort stat tr uname` (`flock` when present), all BusyBox applets;
-`--diff` needs `diff`, `SYSCTL` needs `sysctl`, and syslog needs `logger`
-(skipped without it). Builds
-trim applets (OpenWrt; Ubuntu's 1.37 has no `nohup`), so check before staging:
+cut date dirname grep head id ln ls mkdir mktemp mv pidof rm rmdir sed
+sha256sum sleep sort tr uname`, all BusyBox applets; `stat` and `flock` when
+present (without `stat` it reads modes and owners from `ls -ld`), `diff` for
+`--diff` (without it `--diff` names each file whose content differs: diff a
+read-back copy on the workstation), `sysctl` for `SYSCTL`, and `logger` for
+syslog (skipped without it). Builds trim applets (OpenWrt's has no `stat`
+or `diff`; Ubuntu's 1.37 has no `nohup`), so check before staging:
 
 ```sh
-for a in basename cat chmod chown cp cut date dirname grep head id ln mkdir mktemp mv pidof rm rmdir sed sha256sum sleep sort stat tr uname; do command -v "$a" >/dev/null || echo "missing $a"; done
+for a in basename cat chmod chown cp cut date dirname grep head id ln ls mkdir mktemp mv pidof rm rmdir sed sha256sum sleep sort tr uname; do command -v "$a" >/dev/null || echo "missing $a"; done
 ```
 
-It is tested under dash and under BusyBox `sh` with exactly these applets on
-`PATH`, not on a real OpenWrt image.
+It is tested under dash, under BusyBox `sh` with exactly these applets on
+`PATH`, and in CI on the `openwrt/rootfs` 24.10 image with its own BusyBox
+(`tests/openwrt/Dockerfile`), never through a real OpenWrt boot.
 
 With `SUPERVISOR=none` (or `auto` on a host without `/run/systemd/system`),
 the timer is `sh -c 'trap "" HUP; sleep N; exec sh deploy.sh --expire'` in
