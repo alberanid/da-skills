@@ -50,7 +50,9 @@ owns and their `systemctl --user` units, no root).
    `secret` (`'secret': True`; `SECRET_FILES` in `deploy.sh`) so that `--diff`
    names them without printing their content. `UNITS`, `PROTECTED_PATHS`
    and `PROTECTED_UNITS` hold the invariants. `probes` and `check_target`
-   decide whether the change worked. Leave the machinery below the block
+   decide whether the change worked. Where the project has an alert channel
+   (ntfy, a webhook), call it from `on_rollback`, so that a rollback by the
+   timer or at boot reaches someone. Leave the machinery below the block
    unchanged. A change that is more than file installs (enabling a unit,
    sysctl, a package) gets an extra step and its inverse: see
    [REFERENCE.md](REFERENCE.md).
@@ -145,7 +147,7 @@ directory.
 Done when the project's records match the accepted live state, and the report
 lists what remains untested.
 
-[REFERENCE.md](REFERENCE.md) covers validators, `--diff`, `--extend`, syslog,
+[REFERENCE.md](REFERENCE.md) covers validators, `--diff`, `--extend`, syslog and alerts,
 the expiry policy, reboots, user scope,
 changes the template lacks, hosts without systemd or Python, changes that can
 cut the SSH session, several transactions at once, rolling back an accepted

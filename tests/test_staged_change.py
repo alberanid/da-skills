@@ -93,6 +93,11 @@ STUB_LOGGER = r'''#!/bin/sh
 echo "$2 $4 $5" >>"$STUB_STATE/syslog"
 '''
 
+STUB_ALERT = r'''#!/bin/sh
+echo "$*" >>"$STUB_STATE/alerts"
+[ ! -e "$STUB_STATE/alert-fails" ] || { echo 'alert: connection refused' >&2; exit 7; }
+'''
+
 
 class Variant:
     """Mixin: one template variant. Subclasses set NAME, TEMPLATE, command()."""
@@ -154,6 +159,9 @@ class PythonVariant(Variant):
             'def check_target():',
             target,
             '',
+            'def on_rollback(message):',
+            "    run('alert', message)",
+            '',
         ])
 
 
@@ -197,6 +205,7 @@ class ShVariant(Variant):
             (f'probes() {{ printf "answer %s\\n" "$(cat {q(probe)})"; }}' if probe
              else 'probes() { :; }'),
             f'check_target() {{ {target}; }}',
+            'on_rollback() { alert "$1"; }',
             '',
         ])
 
@@ -237,7 +246,7 @@ class Shared:
             self.bin.mkdir()
             for name, body in [('systemctl', STUB_SYSTEMCTL), ('systemd-run', STUB_SYSTEMD_RUN),
                                ('checkconf', STUB_CHECKCONF), ('loginctl', STUB_LOGINCTL),
-                               ('logger', STUB_LOGGER)]:
+                               ('logger', STUB_LOGGER), ('alert', STUB_ALERT)]:
                 (self.bin / name).write_text(body)
                 (self.bin / name).chmod(0o755)
             if isinstance(self.variant, BusyBoxVariant):
@@ -832,6 +841,60 @@ class Shared:
             self.ok('--apply')
             self.ok('--accept')
             self.assertEqual(self.syslog(), [])
+
+        # --- rollback notification -----------------------------------------------
+
+        def alerts(self):
+            path = self.state / 'alerts'
+            return path.read_text().splitlines() if path.exists() else []
+
+        def test_timer_rollback_is_notified(self):
+            self.ok('--apply')
+            self.ok('--expire')
+            self.assertEqual(self.alerts(), [f'{self.root.name} --expire: PASS rolled back; '
+                                             'original files restored, invariants match'])
+
+        def test_boot_rollback_is_notified(self):
+            self.ok('--apply')
+            self.ok('--boot')  # no reboot: nothing to report
+            self.assertEqual(self.alerts(), [])
+            self.fake_reboot()
+            self.ok('--boot')
+            self.assertEqual(self.alerts(), [f'{self.root.name} --boot: PASS rolled back; '
+                                             'original files restored, invariants match'])
+
+        def test_failed_timer_rollback_is_notified(self):
+            self.ok('--apply')
+            self.live.write_bytes(b'manual fix\n')
+            self.fails('--expire', 'changed outside this transaction')
+            self.assertEqual(self.alerts(), [f'{self.root.name} --expire: FAIL expire: changed '
+                                             f'outside this transaction, nothing restored: '
+                                             f'{self.live}'])
+
+        def test_attended_and_accepting_modes_are_not_notified(self):
+            self.cfg['target_fails'] = True
+            self.fails('--apply', 'service answers 503')  # its user reads the output
+            self.cfg['target_fails'] = False
+            self.root = self.backups / 'app-20261208T110000Z'
+            self.ok('--apply')
+            self.ok('--rollback')
+            self.with_probe()
+            self.cfg['on_expiry'] = 'verify'
+            self.root = self.backups / 'app-20261208T120000Z'
+            self.ok('--apply')
+            self.ok('--expire')  # accepted at expiry
+            self.ok('--expire')  # nothing to do
+            self.assertEqual(self.alerts(), [])
+
+        def test_failed_notification_changes_nothing_else(self):
+            (self.state / 'alert-fails').touch()
+            self.ok('--apply')
+            code, out, err = self.run_mode('--expire')
+            self.assertEqual(code, 0, out + err)
+            self.assertTrue(out.endswith('PASS rolled back; original files restored, '
+                                         'invariants match\n'), out)
+            self.assertIn('on_rollback failed: ', err)
+            self.assertEqual(len(self.alerts()), 1)
 
         # --- diff ----------------------------------------------------------------
 

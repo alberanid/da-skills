@@ -40,7 +40,8 @@ Per-file validators run on the staged copy before anything changes,
 dropped SSH session cannot stop it halfway, `--extend` moves the rollback
 deadline, a boot hook rolls back a change still pending after a reboot (or
 re-arms once for a change that needs one), an opt-in expiry policy accepts a
-change that still verifies, every step is logged to syslog, and a user scope
+change that still verifies, every step is logged to syslog, an optional
+`on_rollback()` hook alerts when the timer or boot hook rolls back, and a user scope
 covers changes to a user's own files and `systemctl --user` units without
 root.
 

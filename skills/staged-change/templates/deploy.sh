@@ -121,6 +121,14 @@ probes() {
 check_target() {
     echo 'staged files installed'
 }
+
+# Called when the timer or the boot hook rolled the change back, or failed
+# to, with the final result line in $1: an alert nobody has to read the logs
+# for, e.g. ntfy publish alerts "$1". Best effort: a non-zero return is
+# reported on stderr and changes nothing else.
+on_rollback() {
+    :
+}
 # <<< change config
 
 ROOT=$(cd "$(dirname "$0")" && pwd -P) || exit 1
@@ -131,6 +139,7 @@ if [ "$SCOPE" = user ]; then BOOT_TARGET=default.target; else BOOT_TARGET=multi-
 MODE=${1:-}
 ARG=${2:-}
 ERR=
+LAST=                        # the last result line say() printed
 SUP=
 ME=
 NL='
@@ -144,12 +153,21 @@ err() {
 # Prints a result line; the modes that take the lock also log it to syslog.
 say() {
     printf '%s\n' "$1"
+    LAST=$1
     [ "$SYSLOG" = 1 ] || return 0
     case $MODE in --check | --diff | --status | --apply-detached) return 0 ;; esac
     command -v logger >/dev/null 2>&1 || return 0
     case $1 in FAIL*) _pri=user.err ;; *) _pri=user.notice ;; esac
     # Best effort: a missing syslog must not fail a rollback.
     logger -t staged-change -p "$_pri" "$(basename "$ROOT") $MODE: $1" 2>/dev/null || true
+}
+
+# Runs on_rollback() when an unattended mode (run by the timer or at boot)
+# ended in a rollback or a FAIL.
+notify() {
+    case $MODE in --expire | --boot) ;; *) return 0 ;; esac
+    case $LAST in FAIL* | 'PASS rolled back'*) ;; *) return 0 ;; esac
+    on_rollback "$(basename "$ROOT") $MODE: $LAST" </dev/null || echo "on_rollback failed: exit $?" >&2
 }
 
 # systemctl and systemd-run against the scope's manager.
@@ -897,7 +915,9 @@ umask 077
 # detached --apply takes it.
 case $MODE in --check | --diff | --status | --apply-detached) NOLOCK=1 ;; *) NOLOCK= ;; esac
 if guard && { [ -n "$NOLOCK" ] || lock; } && "$FN"; then
+    notify
     exit 0
 fi
 say "FAIL ${MODE#--}: $ERR"
+notify
 exit 1

@@ -49,7 +49,7 @@ follower takes an exclusive lock on the transaction directory (`flock`;
 that fires while `--accept` is running waits for it, then finds
 `ACCEPTED.json` and does nothing.
 
-## Syslog
+## Syslog and alerts
 
 With `SYSLOG` on (the default), every mode that takes the lock sends each of
 its result lines (`PASS`, `FAIL`, `Applied`) to syslog through `logger`:
@@ -60,6 +60,17 @@ and the boot hook did while nobody watched: `journalctl -t staged-change`, or
 `logread -e staged-change` on OpenWrt; a central log collector picks it up
 with the rest. Logging is best effort: without `logger` or a syslog daemon the
 modes run unchanged.
+
+`on_rollback()` (empty by default) is the alert for what happens unattended.
+It runs once, at the end of `--expire` or `--boot`, when that mode rolled the
+change back or ended on `FAIL` (a rollback that found a file changed outside
+the transaction, a lock it could not take). Its argument is the syslog message
+of the final line: `<name>-<stamp> --expire: PASS rolled back; ...`. A manual
+`--rollback`, a failed `--apply` and an accept at expiry do not call it: someone
+reads their output, or nothing went wrong. Use a command with its own short
+timeout (`ntfy publish`, `curl -m 10`, `wget -T 10`); its failure goes to
+stderr (the timer's journal) and changes neither the result nor the exit
+status.
 
 ## Diff
 

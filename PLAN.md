@@ -1,6 +1,6 @@
 # Plan
 
-Open work for the `staged-change` skill, as of 2026-12-08 (plugin 0.7.1). It
+Open work for the `staged-change` skill, as of 2026-12-08 (plugin 0.8.0). It
 covers ideas raised during development and not yet implemented, problems
 found along the way, and what is still untested. Each entry says why it
 matters and where it touches. Every behaviour change lands in both templates,
@@ -8,11 +8,6 @@ in a contract test and in a version bump (see [AGENTS.md](AGENTS.md)).
 
 ## Features
 
-- **Notify on rollback (`ON_ROLLBACK`).** An optional command run after an
-  automatic rollback (timer, boot hook, failed expiry verify), e.g. a
-  webhook or `ntfy`. Syslog already records it, but only someone who reads
-  the logs or alerts on them learns of it. It must be best effort, like
-  `logger`, and must run after `ROLLED_BACK.json` is written.
 - **Boot hook without systemd.** `ON_BOOT` needs systemd, so on OpenWrt and
   OpenRC a pending change survives a reboot. An init script (`/etc/init.d`
   with `START=99` under procd, an OpenRC `local.d` script) could run `--boot`

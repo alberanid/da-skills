@@ -107,6 +107,13 @@ def check_target():
     """Assert that the change does what it is for; return the PASS text.
     Raise Fail with the reason otherwise. Use wait_for() for readiness."""
     return 'staged files installed'
+
+
+def on_rollback(message):
+    """Called when the timer or the boot hook rolled the change back, or failed
+    to, with the final result line: an alert nobody has to read the logs for,
+    e.g. run('ntfy', 'publish', 'alerts', message). Best effort: a failure here
+    is reported on stderr and changes nothing else."""
 # <<< change config
 
 
@@ -119,7 +126,9 @@ BOOT_TARGET = 'default.target' if SCOPE == 'user' else 'multi-user.target'
 # Modes that take no lock and log nothing: the read-only ones, and the
 # --apply-detached follower, whose --apply does both.
 UNLOCKED = ('--check', '--diff', '--status', '--apply-detached')
+UNATTENDED = ('--expire', '--boot')  # run by the timer or at boot: on_rollback() reports
 MODE = ''  # the running mode, set by main()
+RESULTS = []  # the result lines say() printed, in order
 
 
 class Fail(Exception):
@@ -137,6 +146,7 @@ def run(*args, check=True, timeout=60):
 def say(line, stream=None):
     """Print a result line; outside UNLOCKED modes also log it to syslog."""
     print(line, file=stream or sys.stdout, flush=True)
+    RESULTS.append(line)
     if not SYSLOG or MODE in UNLOCKED or not shutil.which('logger'):
         return
     priority = 'user.err' if line.startswith('FAIL') else 'user.notice'
@@ -146,6 +156,17 @@ def say(line, stream=None):
                        check=False, capture_output=True, timeout=10)
     except (OSError, subprocess.TimeoutExpired):
         pass  # best effort: a missing syslog must not fail a rollback
+
+
+def notify():
+    """Run on_rollback() when an unattended mode ended in a rollback or a FAIL."""
+    last = RESULTS[-1] if RESULTS else ''
+    if MODE not in UNATTENDED or not last.startswith(('FAIL', 'PASS rolled back')):
+        return
+    try:
+        on_rollback(f'{ROOT.name} {MODE}: {last}')
+    except Exception as exc:  # noqa: BLE001 - best effort, like syslog
+        print(f'on_rollback failed: {type(exc).__name__}: {exc}', file=sys.stderr, flush=True)
 
 
 def systemctl(*args, check=False):
@@ -766,13 +787,16 @@ def main(argv):
             # --accept, then sees ACCEPTED.json and refuses.
             lock = os.open(ROOT, os.O_RDONLY)
             fcntl.flock(lock, fcntl.LOCK_EX)
-        return MODES[MODE](*argv[2:]) or 0
+        code = MODES[MODE](*argv[2:]) or 0
     except Fail as exc:
         say(f'FAIL {MODE[2:]}: {exc}')
+        code = 1
     except Exception as exc:  # noqa: BLE001 - every mode must end on a FAIL line
         traceback.print_exc()
         say(f'FAIL {MODE[2:]}: {type(exc).__name__}: {exc}')
-    return 1
+        code = 1
+    notify()
+    return code
 
 
 if __name__ == '__main__':
