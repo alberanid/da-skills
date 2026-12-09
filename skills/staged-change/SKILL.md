@@ -5,7 +5,7 @@ description: Change a live server, router or guest through a transaction script 
 
 # staged-change
 
-A live change is a **transaction** in the spirit of Junos `commit confirmed`.
+A live change is a **transaction**.
 Before the first write it arms a timed rollback, a dead-man's switch. If the
 change cuts off whoever must confirm it, the host restores itself. The states
 are **staged → applied → read back → accepted**, or **rolled back**. Name the
@@ -84,6 +84,14 @@ ready-to-paste command:
 Hosts without `sudo` (OpenWrt) take `ssh root@<host> 'sh /root/<name>-stage/run.sh'`.
 User scope drops `sudo`: `! ssh -t <host> 'sh ~/<name>-stage/run.sh'`, and the
 same for the later modes.
+
+A `!` command runs without a terminal: `ssh -t` allocates no pseudo-terminal
+and `sudo` cannot ask for a password. Before the first `sudo` command for a
+host, probe `ssh -o BatchMode=yes <host> 'sudo -n true'`. If it fails with
+`a password is required`, give this and the later modes without the `!`, for
+the user's own terminal, and ask for the output to be pasted. If a `!` command
+already failed that way, `sudo` refused before running anything: nothing was
+applied and no timer is armed.
 
 `run.sh` applies detached (`--apply-detached`): the apply runs in its own
 unit, so a session that drops mid-apply (an `sshd`, firewall or route change)
