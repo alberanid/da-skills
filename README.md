@@ -30,11 +30,56 @@ ln -s ~/src/da-skills/skills/staged-change ~/.agents/skills/staged-change
 ### staged-change
 
 Applies a change to a live server, router or guest as a transaction.
-The agent stages the files and a `deploy.py` transaction script on the host.
-The user runs `--apply`, which saves the originals, arms a timed rollback
-(`systemd-run`) before the first write, installs, reloads and verifies.
-Unless the user runs `--accept` within the window, the host restores itself.
-Each mode ends on one `PASS`/`FAIL` line.
+The agent stages the files and a transaction script (`deploy.py`, or
+`deploy.sh` on hosts without Python) on the host. The user runs `apply.sh`,
+which saves the originals, arms a timed rollback (`systemd-run`, or a
+background `sleep` without systemd) before the first write, installs, reloads
+and verifies. Unless the user runs `--accept` within the window, the host
+restores itself. Each mode ends on one `PASS`/`FAIL` line.
+
+#### Example
+
+A session that turns off SSH password logins on `web1`, abridged:
+
+> disable password logins for sshd on web1
+
+The agent reads `/etc/ssh/sshd_config` and the `ssh` service read-only, shows
+the diff (`PasswordAuthentication no`), copies `deploy.py`, `apply.sh` and the
+new `sshd_config` to `~/.staged-change/stage/sshd-pw/` on `web1`, and runs
+`--check` and `--diff` there without root. Then it asks you to apply, and says
+that the change rolls back by itself after 10 minutes unless accepted:
+
+```sh
+ssh -t web1 'sudo sh ~/.staged-change/stage/sshd-pw/apply.sh'
+```
+
+You run it and paste the output:
+
+```
+Apply detached as sshd-pw-20261210T091500Z-apply.service; output in /root/.staged-change/transactions/sshd-pw-20261210T091500Z/apply.log
+PASS sshd accepts keys only; 1 files match staged, invariants unchanged
+Applied at 2026-12-10T09:16:02+00:00; automatic rollback at 2026-12-10T09:26:02+00:00 (600s after arming) unless accepted (sshd-pw-20261210T091500Z-rollback.timer)
+```
+
+The agent reports the state (applied, not accepted) and asks for a read-back
+from outside the host: a new key login works, a password login is refused.
+
+```sh
+ssh -o BatchMode=yes web1 true
+ssh -o PubkeyAuthentication=no -o PreferredAuthentications=password web1   # Permission denied (publickey).
+```
+
+If both behave, it gives the accept command, which prints
+`PASS accepted; timed rollback cancelled`:
+
+```sh
+ssh -t web1 'sudo python3 /root/.staged-change/transactions/sshd-pw-20261210T091500Z/deploy.py --accept'
+```
+
+Last, it gives the command that removes the staging directory; the
+transaction directory stays as the rollback copy. Had the change locked you
+out, waiting until 09:26:02 would have restored the original `sshd_config`
+and reloaded `ssh`.
 
 - [SKILL.md](skills/staged-change/SKILL.md): the steps (stage, apply, read
   back, accept, record).
