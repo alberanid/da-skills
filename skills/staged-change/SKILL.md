@@ -14,13 +14,13 @@ project's own rules (its `CLAUDE.md`/`AGENTS.md`, runbooks, plans) override
 this skill where they differ.
 
 Pick a short `<name>` and one UTC `<stamp>` (`date -u +%Y%m%dT%H%M%SZ`) and use
-them in every path: the transaction directory `<base>/<name>-<stamp>/` on the
-host (the rollback copy and evidence, kept), and the staging directory
-`~<user>/.staged-change/stage/<name>/` (deleted after acceptance). `<base>`
-is `/root/.staged-change/transactions` in **system scope** (root, system files
+them in every path on the host: the staging directory
+`~/.staged-change/stage/<name>/` of the account you copy files as (deleted
+after acceptance), and the transaction directory `<base>/<name>-<stamp>/`
+(the rollback copy and evidence, kept). `<base>` is
+`/root/.staged-change/transactions` in **system scope** (root, system files
 and units), and `/home/<user>/.staged-change/transactions` in **user scope**
-(files the user owns
-and their `systemctl --user` units, no root).
+(files the user owns and their `systemctl --user` units, no root).
 
 ## 1. Stage
 
@@ -33,15 +33,18 @@ and their `systemctl --user` units, no root).
    [templates/deploy.py](templates/deploy.py) where `python3` >= 3.9 and
    systemd exist, otherwise [templates/deploy.sh](templates/deploy.sh)
    (POSIX `sh`; OpenWrt, BusyBox, Alpine; `SUPERVISOR=none` without systemd).
-   Both have the same modes, markers and output lines. Fill in only the block
-   between `>>> change config` and `<<< change config`: `SCOPE` and
-   `BACKUP_BASE` (a literal `<base>`) first. Keep `ON_BOOT = 'rollback'` (a
-   reboot while pending rolls back); take `'rearm'` when the change needs a
-   reboot before it can be read back, and `'off'` only where there is no
-   boot hook (`deploy.sh` without systemd uses an OpenWrt `rc.d` or OpenRC
-   `local.d` script; preflight says when neither exists). Keep `ON_EXPIRY = 'rollback'` unless the user asks for
-   accept-on-expiry and the change cannot cut remote access (see
-   [REFERENCE.md](REFERENCE.md#expiry-policy)).
+   Both have the same modes, markers and output lines, and the same setting
+   names (`ON_BOOT = 'rollback'` in `deploy.py` is `ON_BOOT=rollback` in
+   `deploy.sh`). Fill in only the block between `>>> change config` and
+   `<<< change config`: `SCOPE` and `BACKUP_BASE` (a literal `<base>`) first,
+   and `STAGE_OUT` as the staging directory's `out/`, so the evidence is
+   readable without root. Keep `ON_BOOT = 'rollback'` (a reboot while pending
+   rolls back); take `'rearm'` when the change needs a reboot before it can
+   be read back, and `'off'` only where there is no boot hook (`deploy.sh`
+   without systemd uses an OpenWrt `rc.d` or OpenRC `local.d` script;
+   preflight says when neither exists). Keep `ON_EXPIRY = 'rollback'` unless
+   the user asks for accept-on-expiry and the change cannot cut remote access
+   (see [REFERENCE.md](REFERENCE.md#expiry-policy)).
    `FILES` holds each file's mode/owner and the `base`: a sha256 prefix of
    the live file you diffed against. That prefix is the **drift** guard.
    Give every file that has a syntax checker a `validate` command with `%s`
@@ -60,14 +63,16 @@ and their `systemctl --user` units, no root).
    rollback restores (removing a `sysctl.d` file does not reset the running
    value); anything else (a package, `ip rule`) gets a hand-written step and
    its inverse: see [REFERENCE.md](REFERENCE.md#changes-beyond-file-installs).
-4. Copy [templates/apply.sh](templates/apply.sh) and set its paths, `B` and `SCRIPT`. Set
-   `STAGE_OUT` to `<stage>/out` so the evidence is readable without root.
+4. Copy [templates/apply.sh](templates/apply.sh) and fill in `S` (the staging
+   directory), `B` (`<base>`), `<name>-<stamp>` in `T`, `SCRIPT` and the
+   staged file names.
 5. Copy the script, `apply.sh` and the staged files into the staging directory
    (`mkdir -p` it first: `scp -r` does not create its parents).
    That is the only write to the host at this stage. Run
-   `python3 ~/.staged-change/stage/<name>/deploy.py --check` (or `sh …/deploy.sh --check`)
-   there without root, then `--diff`: it shows what the apply will change in
-   the live files as they are now, mode and owner included.
+   `python3 ~/.staged-change/stage/<name>/deploy.py --check` (or
+   `sh …/deploy.sh --check`) there without root, then `--diff`: it shows what
+   the apply will change in the live files as they are now, mode and owner
+   included.
 
 Done when the diff has been shown, the staging directory is complete, `--check`
 and `--diff` print `PASS` (or fail only on what needs root: unreadable files,
@@ -83,9 +88,13 @@ ready-to-paste command:
 ! ssh -t <host> 'sudo sh ~/.staged-change/stage/<name>/apply.sh'
 ```
 
-Hosts without `sudo` (OpenWrt) take `ssh root@<host> 'sh /root/.staged-change/stage/<name>/apply.sh'`.
-User scope drops `sudo`: `! ssh -t <host> 'sh ~/.staged-change/stage/<name>/apply.sh'`, and the
-same for the later modes.
+Hosts without `sudo` (OpenWrt) take
+`! ssh root@<host> 'sh /root/.staged-change/stage/<name>/apply.sh'`. User
+scope drops `sudo`: `! ssh -t <host> 'sh ~/.staged-change/stage/<name>/apply.sh'`.
+The later modes run the script in the transaction directory, the same way:
+`sudo python3 <base>/<name>-<stamp>/deploy.py --<mode>`, or
+`sudo sh <base>/<name>-<stamp>/deploy.sh --<mode>`; the examples below use
+`deploy.py`.
 
 A `!` command runs without a terminal: `ssh -t` allocates no pseudo-terminal
 and `sudo` cannot ask for a password. Before the first `sudo` command for a
@@ -103,10 +112,10 @@ session is lost, the output is in `<base>/<name>-<stamp>/apply.log`, and
 apply goes on, then `apply_exit`, its exit status.
 
 Say which `PASS` line to expect, and that the change rolls back by itself after
-`ROLLBACK_AFTER` (default 600 s) unless accepted, and on a reboot while
-pending (unless `ON_BOOT` says otherwise). Say also that if the user loses
-access, they get it back by waiting that long. With `ON_EXPIRY = 'verify'`,
-say instead that expiry accepts the change if it still verifies. The timer stays even for a
+`ROLLBACK_AFTER` (default 600 s) unless accepted, and on a reboot while pending
+(unless `ON_BOOT` says otherwise). Say also that if the user loses access, they
+get it back by waiting that long. With `ON_EXPIRY = 'verify'`, say instead that
+expiry accepts the change if it still verifies. The timer stays even for a
 one-line change. Size the window to the read-back, not to the change. The
 `Applied` line and `out/timer.json` give the rollback time.
 
@@ -138,15 +147,13 @@ the host, or the failure is reported together with the rollback state.
 ! ssh -t <host> 'sudo python3 <base>/<name>-<stamp>/deploy.py --accept'
 ```
 
-(`sh …/deploy.sh --accept` for the sh variant.) Then confirm from your side:
-`out/ACCEPTED.json` exists, the timer is gone (`systemctl is-active <timer>`,
-with `--user` in user scope, reports `inactive` for the timer named in
-`out/timer.json`; with
-`SUPERVISOR=none`, `--status` as root reports `"timer_active": false`), the
-boot hook is gone (`"boot_hook": false`), and the live files still
-match. A change that only proves itself after a reboot or a
-natural renewal (DHCP lease, RA, PPP reconnect, certificate renewal) is
-accepted with that test listed as open.
+Then confirm from your side: `out/ACCEPTED.json` exists, the timer is gone
+(`systemctl is-active <timer>`, with `--user` in user scope, reports `inactive`
+for the timer named in `out/timer.json`; with `SUPERVISOR=none`, `--status` as
+root reports `"timer_active": false`), the boot hook is gone (`"boot_hook":
+false`), and the live files still match. A change that only proves itself after
+a reboot or a natural renewal (DHCP lease, RA, PPP reconnect, certificate
+renewal) is accepted with that test listed as open.
 
 ## 5. Record
 
@@ -156,13 +163,13 @@ dated evidence: what was verified, from where, and what remains untested.
 Point to the transaction directory as the rollback copy; the host's syslog
 holds every step with its time (`journalctl -t staged-change`, OpenWrt
 `logread -e staged-change`). Give the command that removes the staging
-directory.
+directory: `ssh <host> 'rm -r ~/.staged-change/stage/<name>'`.
 
 Done when the project's records match the accepted live state, and the report
 lists what remains untested.
 
-[REFERENCE.md](REFERENCE.md) covers validators, `--diff`, `--extend`, syslog and alerts,
-the expiry policy, reboots, user scope,
-changes the template lacks, hosts without systemd or Python, changes that can
-cut the SSH session, dependent transactions chained with `AFTER`, rolling back an accepted
-change, and the failure modes.
+[REFERENCE.md](REFERENCE.md) covers the transaction directory, `--diff`,
+`--extend`, syslog and alerts, the expiry policy, reboots, validators, user
+scope, changes beyond file installs, changes that can cut the SSH session,
+hosts without systemd or Python, dependent transactions chained with `AFTER`,
+rolling back an accepted change, and the failure modes.

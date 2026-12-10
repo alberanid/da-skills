@@ -2,13 +2,14 @@
 """Transaction script for one staged change: <describe the change>.
 
 Runs from its transaction directory BACKUP_BASE/<name>-<stamp>/, next to the
-staged files it installs: as root in system scope, as the files' owner with
+staged files it installs, where apply.sh copies it from the staging directory
+and starts --apply-detached: as root in system scope, as the files' owner with
 the user's systemd manager in user scope. Single use: stage a new transaction
 to retry. Requires Python >= 3.9 and systemd on the host; deploy.sh is the
 POSIX sh variant with the same modes, files and output lines.
 
-  --check     read-only preflight (drift, validators, health); runs from the staging
-              directory too, without root where the files are readable
+  --check     read-only preflight (drift, validators, health); runs from the
+              staging directory too, without root where the files are readable
   --diff      read-only: what --apply would change in each file; like --check,
               from the staging directory too
   --apply     save originals, arm the timed rollback, install, reload, verify;

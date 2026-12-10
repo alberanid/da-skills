@@ -3,18 +3,20 @@
 #
 # POSIX sh variant of deploy.py for hosts without Python >= 3.9 (OpenWrt,
 # BusyBox, Alpine): same modes, transaction directory, JSON markers and
-# PASS/FAIL lines. Runs from BACKUP_BASE/<name>-<stamp>/, next to the staged
-# files it installs: as root in system scope, as the files' owner in user
-# scope. Single use: stage a new transaction to retry.
+# PASS/FAIL lines. Runs from its transaction directory
+# BACKUP_BASE/<name>-<stamp>/, next to the staged files it installs, where
+# apply.sh copies it from the staging directory and starts --apply-detached:
+# as root in system scope, as the files' owner in user scope. Single use: stage a new transaction to retry.
 # Needs only the BusyBox applets listed in REFERENCE.md; uses flock when
 # present (a mkdir lock otherwise), and systemd-run, or a background sleep
 # without systemd, for the timer.
 #
-#   --check     read-only preflight (drift, validators, health); also from the
-#               staging directory, without root
+#   --check     read-only preflight (drift, validators, health); runs from the
+#               staging directory too, without root where the files are readable
 #   --diff      read-only: what --apply would change in each file; like --check,
 #               from the staging directory too
-#   --apply     save originals, arm the timed rollback, install, reload, verify
+#   --apply     save originals, arm the timed rollback, install, reload, verify;
+#               a failure rolls back at once
 #   --apply-detached
 #               run --apply where a lost session cannot stop it (a transient
 #               unit, or a hangup-proof background shell); wait for it and

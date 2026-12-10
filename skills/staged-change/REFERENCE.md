@@ -77,15 +77,16 @@ status.
 
 ## Diff
 
-`--diff` prints, for each file, what `--apply` would change in the live file
-as it is now: mode, owner and group changes, `new file` for a file that does
-not exist yet, then a unified diff from the live content to the staged one
-(`diff -u` in `deploy.sh`, the same format from `difflib` in `deploy.py`; a
-file with a NUL byte gets one line, `Binary files <live> and <live> (staged) differ`). It ends on `PASS diff: <n> of <m> files differ`.
-Like `--check` it is read-only, takes no lock and runs from the staging
-directory, without root where the live files are readable. It does not check
-drift against `base`: `--check` does. A file marked `secret` gets
-`content differs (secret: not shown)` instead of its diff.
+`--diff` prints, for each file, what `--apply` would change in the live file as
+it is now: mode, owner and group changes, `new file` for a file that does not
+exist yet, then a unified diff from the live content to the staged one (`diff
+-u` in `deploy.sh`, the same format from `difflib` in `deploy.py`; a file with
+a NUL byte gets one line, `Binary files <live> and <live> (staged) differ`). It
+ends on `PASS diff: <n> of <m> files differ`. Like `--check` it is read-only,
+takes no lock and runs from the staging directory, without root where the live
+files are readable. It does not check drift against `base`: `--check` does. A
+file marked `secret` gets `content differs (secret: not shown)` instead of its
+diff.
 
 ## Expiry policy
 
@@ -190,11 +191,11 @@ systemd manager. Preflight refuses:
 `BACKUP_BASE` is a literal path (`/home/<user>/.staged-change/transactions`),
 not one built from `$HOME` or `$XDG_*`: the script also runs from the user
 manager's timer and boot hook, whose environment need not match the login
-shell's. `RELOAD`/`reload()` commands write
-`systemctl --user` themselves. Run the modes from a login session over `ssh`,
-not through `sudo -u`, which leaves no `XDG_RUNTIME_DIR` and so no user bus.
-Without systemd (`SUPERVISOR=none`) the `sleep` timer survives logout unless
-logind runs with `KillUserProcesses=yes`.
+shell's. `RELOAD`/`reload()` commands write `systemctl --user` themselves. Run
+the modes from a login session over `ssh`, not through `sudo -u`, which leaves
+no `XDG_RUNTIME_DIR` and so no user bus. Without systemd (`SUPERVISOR=none`)
+the `sleep` timer survives logout unless logind runs with
+`KillUserProcesses=yes`.
 
 ## Changes beyond file installs
 
@@ -241,12 +242,12 @@ it starts `--apply` as the transient unit `<name>-<stamp>-apply.service`
 SIGHUP), waits for it, prints its output and exits with its status. The apply
 writes to `apply.log`, then its exit status to `apply.exit`. If the session
 drops, or Ctrl-C stops the wait, the apply goes on: read `apply.log` and
-`--status` from a new session. `--status` reports `"apply_running": true`
-until the apply ends, then `"apply_exit"` (null when no detached apply
-finished); `"after"` and `"dependents"` show a chain. A unit that ends without writing
-`apply.exit` (killed, or the host rebooted) is reported as `apply ended
-without a result`. The detached apply runs in the unit's clean environment,
-the same as the rollback timer's.
+`--status` from a new session. `--status` reports `"apply_running": true` until
+the apply ends, then `"apply_exit"` (null when no detached apply finished);
+`"after"` and `"dependents"` show a chain. A unit that ends without writing
+`apply.exit` (killed, or the host rebooted) is reported as `apply ended without
+a result`. The detached apply runs in the unit's clean environment, the same as
+the rollback timer's.
 
 Keep a second session open over another path (console, out-of-band network)
 when one exists.
@@ -270,14 +271,14 @@ It is tested under dash, under BusyBox `sh` with exactly these applets on
 `PATH`, and in CI on the `openwrt/rootfs` 24.10 image with its own BusyBox
 (`tests/openwrt/Dockerfile`), never through a real OpenWrt boot.
 
-With `SUPERVISOR=none` (or `auto` on a host without `/run/systemd/system`),
-the timer is `sh -c 'trap "" HUP; sleep N; exec sh deploy.sh --expire'` in
-the background, with its PID in `timer.id` and its output in `rollback.log`.
+With `SUPERVISOR=none` (or `auto` on a host without `/run/systemd/system`), the
+timer is `sh -c 'trap "" HUP; sleep N; exec sh deploy.sh --expire'` in the
+background, with its PID in `timer.id` and its output in `rollback.log`.
 Disarming kills that PID after checking that `/proc/<pid>/cmdline` still names
-the timer. The default `unit_active` and `unit_start`
-then use `pidof`, which catches a crashed or restarted daemon by name; override
-them in the config block for the host's service manager (OpenWrt
-`/etc/init.d/<svc> running`, OpenRC `rc-service <svc> status`).
+the timer. The default `unit_active` and `unit_start` then use `pidof`, which
+catches a crashed or restarted daemon by name; override them in the config
+block for the host's service manager (OpenWrt `/etc/init.d/<svc> running`,
+OpenRC `rc-service <svc> status`).
 
 OpenWrt has no `sudo` and often no `bash`: run `apply.sh` and the modes as
 `root` with `sh`. A `uci` change is a file under `/etc/config/`: stage the
@@ -289,13 +290,13 @@ see [Reboots](#reboots)).
 
 ## Several transactions at once
 
-Changes that build on each other (a package config, then the firewall rule
-that opens its port) are separate transactions, each with its own directory
-and timer, chained with `AFTER`: the later one names the earlier one's
-directory. Stage them together, with the stamps fixed in each `apply.sh`, and
-apply in order: `sudo sh ~/.staged-change/stage/<first>/apply.sh && sudo sh
-~/.staged-change/stage/<second>/apply.sh`. The `&&` matters: a failed first apply has already
-rolled back, and the second must not run on top of it.
+Changes that build on each other (a package config, then the firewall rule that
+opens its port) are separate transactions, each with its own directory and
+timer, chained with `AFTER`: the later one names the earlier one's directory.
+Stage them together, with the stamps fixed in each `apply.sh`, and apply in
+order: `sudo sh ~/.staged-change/stage/<first>/apply.sh && sudo sh
+~/.staged-change/stage/<second>/apply.sh`. The `&&` matters: a failed first
+apply has already rolled back, and the second must not run on top of it.
 
 | Action | Effect on the chain |
 |---|---|

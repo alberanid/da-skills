@@ -88,9 +88,10 @@ and reloaded `ssh`.
 - [templates/deploy.sh](skills/staged-change/templates/deploy.sh): the same
   contract in POSIX `sh` for hosts without Python (OpenWrt, BusyBox, Alpine),
   with a background `sleep` timer where systemd is missing.
-- [templates/apply.sh](skills/staged-change/templates/apply.sh): the apply step,
-  which copies the staging directory into the transaction directory and
-  applies from there, detached.
+- [templates/apply.sh](skills/staged-change/templates/apply.sh): the apply
+  step, which copies the transaction script and the staged files from the
+  staging directory into a new transaction directory and applies from there,
+  detached.
 - [REFERENCE.md](skills/staged-change/REFERENCE.md): extra state, hosts without
   systemd/Python, SSH-cutting changes, failure modes.
 
