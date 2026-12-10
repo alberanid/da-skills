@@ -1,10 +1,11 @@
 #!/bin/sh
 # Apply step for <name>: copy the staging directory into a fresh transaction
-# directory and apply from there. System scope: sudo sh ~/<name>-stage/run.sh.
-# User scope: sh ~/<name>-stage/run.sh, as the user, from a login session.
+# directory and apply from there. System scope:
+# sudo sh ~/.staged-change/stage/<name>/run.sh. User scope:
+# sh ~/.staged-change/stage/<name>/run.sh, as the user, from a login session.
 set -eu
-S='/home/<user>/<name>-stage'
-B='/root/.backups'   # BACKUP_BASE; user scope: /home/<user>/.local/state/staged-change
+S='/home/<user>/.staged-change/stage/<name>'
+B='/root/.staged-change/transactions'   # BACKUP_BASE; user scope: /home/<user>/.staged-change/transactions
 T="$B/<name>-<stamp>"
 SCRIPT='deploy.py'   # or deploy.sh on hosts without Python >= 3.9
 [ ! -e "$T" ] || { echo "FAIL run: $T exists; stage a new transaction"; exit 1; }

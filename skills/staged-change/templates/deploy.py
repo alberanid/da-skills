@@ -51,8 +51,8 @@ HOST = 'example'           # must equal `uname -n` on the target
 # `systemctl --user` units, run as that user; needs lingering.
 SCOPE = 'system'
 # A literal path, not $HOME or $XDG_*: the timer's environment differs. User
-# scope: Path('/home/<user>/.local/state/staged-change').
-BACKUP_BASE = Path('/root/.backups')
+# scope: Path('/home/<user>/.staged-change/transactions').
+BACKUP_BASE = Path('/root/.staged-change/transactions')
 REQUIRE_ROOT = True        # system scope; user scope refuses root
 ROLLBACK_AFTER = 600       # seconds until the automatic rollback
 # Result lines of the changing modes go to syslog through `logger`, tagged
@@ -71,12 +71,12 @@ ON_BOOT = 'rollback'
 BOOT_UNIT_DIR = None       # None: /etc/systemd/system, or ~/.config/systemd/user
 # Evidence copies (before/verified/ACCEPTED/ROLLED_BACK.json) for read-back
 # without root, owned by the staging directory's owner. None disables them.
-STAGE_OUT = None           # e.g. Path('/home/<user>/<name>-stage/out')
+STAGE_OUT = None           # e.g. Path('/home/<user>/.staged-change/stage/<name>/out')
 # The transaction this one builds on, for dependent changes applied in order:
 # its directory under BACKUP_BASE. --apply needs it applied and not rolled
 # back; --accept and --extend act on it first; its rollback (manual, timer or
 # boot) rolls this one back first. None: the transaction stands alone.
-AFTER = None               # e.g. Path('/root/.backups/<first>-<stamp>')
+AFTER = None               # e.g. Path('/root/.staged-change/transactions/<first>-<stamp>')
 # Live path -> staged file next to this script, its mode/owner/group (names
 # or numeric ids), and 'base': a sha256 prefix (>= 12 hex) of the live file the
 # change was reviewed against, or '' when the file must not exist yet. A

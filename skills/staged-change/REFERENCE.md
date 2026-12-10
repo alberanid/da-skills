@@ -187,9 +187,10 @@ systemd manager. Preflight refuses:
   without it the user manager, and the timer with it, stops when the last
   session ends, so a change that cuts the session would never roll back.
 
-`BACKUP_BASE` is a literal path (`/home/<user>/.local/state/staged-change`):
-the rollback runs from the user manager, whose environment need not match the
-login shell's `$XDG_STATE_HOME`. `RELOAD`/`reload()` commands write
+`BACKUP_BASE` is a literal path (`/home/<user>/.staged-change/transactions`),
+not one built from `$HOME` or `$XDG_*`: the script also runs from the user
+manager's timer and boot hook, whose environment need not match the login
+shell's. `RELOAD`/`reload()` commands write
 `systemctl --user` themselves. Run the modes from a login session over `ssh`,
 not through `sudo -u`, which leaves no `XDG_RUNTIME_DIR` and so no user bus.
 Without systemd (`SUPERVISOR=none`) the `sleep` timer survives logout unless
@@ -292,8 +293,8 @@ Changes that build on each other (a package config, then the firewall rule
 that opens its port) are separate transactions, each with its own directory
 and timer, chained with `AFTER`: the later one names the earlier one's
 directory. Stage them together, with the stamps fixed in each `run.sh`, and
-apply in order: `sudo sh ~/<first>-stage/run.sh && sudo sh
-~/<second>-stage/run.sh`. The `&&` matters: a failed first apply has already
+apply in order: `sudo sh ~/.staged-change/stage/<first>/run.sh && sudo sh
+~/.staged-change/stage/<second>/run.sh`. The `&&` matters: a failed first apply has already
 rolled back, and the second must not run on top of it.
 
 | Action | Effect on the chain |

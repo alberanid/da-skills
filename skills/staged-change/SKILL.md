@@ -16,10 +16,11 @@ this skill where they differ.
 Pick a short `<name>` and one UTC `<stamp>` (`date -u +%Y%m%dT%H%M%SZ`) and use
 them in every path: the transaction directory `<base>/<name>-<stamp>/` on the
 host (the rollback copy and evidence, kept), and the staging directory
-`~<user>/<name>-stage/` (deleted after acceptance). `<base>` is
-`/root/.backups` in **system scope** (root, system files and units), and
-`/home/<user>/.local/state/staged-change` in **user scope** (files the user
-owns and their `systemctl --user` units, no root).
+`~<user>/.staged-change/stage/<name>/` (deleted after acceptance). `<base>`
+is `/root/.staged-change/transactions` in **system scope** (root, system files
+and units), and `/home/<user>/.staged-change/transactions` in **user scope**
+(files the user owns
+and their `systemctl --user` units, no root).
 
 ## 1. Stage
 
@@ -61,9 +62,10 @@ owns and their `systemctl --user` units, no root).
    its inverse: see [REFERENCE.md](REFERENCE.md#changes-beyond-file-installs).
 4. Copy [templates/run.sh](templates/run.sh) and set its paths, `B` and `SCRIPT`. Set
    `STAGE_OUT` to `<stage>/out` so the evidence is readable without root.
-5. Copy the script, `run.sh` and the staged files into the staging directory.
+5. Copy the script, `run.sh` and the staged files into the staging directory
+   (`mkdir -p` it first: `scp -r` does not create its parents).
    That is the only write to the host at this stage. Run
-   `python3 ~/<name>-stage/deploy.py --check` (or `sh …/deploy.sh --check`)
+   `python3 ~/.staged-change/stage/<name>/deploy.py --check` (or `sh …/deploy.sh --check`)
    there without root, then `--diff`: it shows what the apply will change in
    the live files as they are now, mode and owner included.
 
@@ -78,11 +80,11 @@ The user runs it, unless they said in this session that you may. Give one
 ready-to-paste command:
 
 ```sh
-! ssh -t <host> 'sudo sh ~/<name>-stage/run.sh'
+! ssh -t <host> 'sudo sh ~/.staged-change/stage/<name>/run.sh'
 ```
 
-Hosts without `sudo` (OpenWrt) take `ssh root@<host> 'sh /root/<name>-stage/run.sh'`.
-User scope drops `sudo`: `! ssh -t <host> 'sh ~/<name>-stage/run.sh'`, and the
+Hosts without `sudo` (OpenWrt) take `ssh root@<host> 'sh /root/.staged-change/stage/<name>/run.sh'`.
+User scope drops `sudo`: `! ssh -t <host> 'sh ~/.staged-change/stage/<name>/run.sh'`, and the
 same for the later modes.
 
 A `!` command runs without a terminal: `ssh -t` allocates no pseudo-terminal
