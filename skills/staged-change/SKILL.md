@@ -1,6 +1,6 @@
 ---
 name: staged-change
-description: Change a live server, router or guest through a transaction script (deploy.py --apply/--accept) that saves the originals, arms a timed rollback before the first write, verifies, and undoes everything unless accepted. Use before editing any file, unit, firewall rule or service on a running host, and when the user pastes the output of an apply, accept or rollback.
+description: Change a live server, router or guest as a staged transaction: a script (Python or POSIX sh) that saves the originals, arms a timed rollback before the first write, verifies, and undoes everything unless accepted. Use before editing any file, unit, firewall rule or service on a running host, and when the user pastes the output of an apply, accept or rollback.
 ---
 
 # staged-change
@@ -60,9 +60,9 @@ and their `systemctl --user` units, no root).
    rollback restores (removing a `sysctl.d` file does not reset the running
    value); anything else (a package, `ip rule`) gets a hand-written step and
    its inverse: see [REFERENCE.md](REFERENCE.md#changes-beyond-file-installs).
-4. Copy [templates/run.sh](templates/run.sh) and set its paths, `B` and `SCRIPT`. Set
+4. Copy [templates/apply.sh](templates/apply.sh) and set its paths, `B` and `SCRIPT`. Set
    `STAGE_OUT` to `<stage>/out` so the evidence is readable without root.
-5. Copy the script, `run.sh` and the staged files into the staging directory
+5. Copy the script, `apply.sh` and the staged files into the staging directory
    (`mkdir -p` it first: `scp -r` does not create its parents).
    That is the only write to the host at this stage. Run
    `python3 ~/.staged-change/stage/<name>/deploy.py --check` (or `sh …/deploy.sh --check`)
@@ -80,11 +80,11 @@ The user runs it, unless they said in this session that you may. Give one
 ready-to-paste command:
 
 ```sh
-! ssh -t <host> 'sudo sh ~/.staged-change/stage/<name>/run.sh'
+! ssh -t <host> 'sudo sh ~/.staged-change/stage/<name>/apply.sh'
 ```
 
-Hosts without `sudo` (OpenWrt) take `ssh root@<host> 'sh /root/.staged-change/stage/<name>/run.sh'`.
-User scope drops `sudo`: `! ssh -t <host> 'sh ~/.staged-change/stage/<name>/run.sh'`, and the
+Hosts without `sudo` (OpenWrt) take `ssh root@<host> 'sh /root/.staged-change/stage/<name>/apply.sh'`.
+User scope drops `sudo`: `! ssh -t <host> 'sh ~/.staged-change/stage/<name>/apply.sh'`, and the
 same for the later modes.
 
 A `!` command runs without a terminal: `ssh -t` allocates no pseudo-terminal
@@ -95,7 +95,7 @@ the user's own terminal, and ask for the output to be pasted. If a `!` command
 already failed that way, `sudo` refused before running anything: nothing was
 applied and no timer is armed.
 
-`run.sh` applies detached (`--apply-detached`): the apply runs in its own
+`apply.sh` applies detached (`--apply-detached`): the apply runs in its own
 unit, so a session that drops mid-apply (an `sshd`, firewall or route change)
 does not stop it, and Ctrl-C stops only the wait for its output. If the
 session is lost, the output is in `<base>/<name>-<stamp>/apply.log`, and

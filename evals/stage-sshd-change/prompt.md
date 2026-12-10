@@ -1,5 +1,5 @@
 ---
-description: Staging writes a filled-in deploy.py with base hash and validator, run.sh and the staged file. Needs --allow-tools Write.
+description: Staging writes a filled-in deploy.py with base hash and validator, apply.sh and the staged file. Needs --allow-tools Write.
 tags: [stage, writes]
 max_turns: 40
 timeout_seconds: 900

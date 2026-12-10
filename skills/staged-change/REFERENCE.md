@@ -9,7 +9,7 @@ script. Both variants write the same JSON markers (the keys below):
 
 | Entry | Written by | Meaning |
 |---|---|---|
-| `deploy.py` or `deploy.sh`, staged files | `run.sh` | the reviewed change |
+| `deploy.py` or `deploy.sh`, staged files | `apply.sh` | the reviewed change |
 | `previous/` | `--apply` | originals, `NN-<basename>`, modes preserved |
 | `apply.log`, `apply.exit` | `--apply-detached` | the detached apply's output, and its exit status once it ends; `apply.log` claims the transaction |
 | `before.json` | `--apply` | `previous` (hash/mode/owner/group/copy, or null), `created_dirs`, `boot_id`; its presence makes the transaction used |
@@ -235,7 +235,7 @@ directions in a fixture.
 
 When the change restarts `sshd`, rewrites the firewall, or moves the route the
 session uses, an apply running inside the session would die with it, halfway,
-leaving the timer to restore the host. So `run.sh` runs `--apply-detached`:
+leaving the timer to restore the host. So `apply.sh` runs `--apply-detached`:
 it starts `--apply` as the transient unit `<name>-<stamp>-apply.service`
 (`systemd-run --collect`; without systemd, a background shell that ignores
 SIGHUP), waits for it, prints its output and exits with its status. The apply
@@ -279,7 +279,7 @@ then use `pidof`, which catches a crashed or restarted daemon by name; override
 them in the config block for the host's service manager (OpenWrt
 `/etc/init.d/<svc> running`, OpenRC `rc-service <svc> status`).
 
-OpenWrt has no `sudo` and often no `bash`: run `run.sh` and the modes as
+OpenWrt has no `sudo` and often no `bash`: run `apply.sh` and the modes as
 `root` with `sh`. A `uci` change is a file under `/etc/config/`: stage the
 file itself, and reload with the service's init script
 (`/etc/init.d/network reload`).
@@ -292,9 +292,9 @@ see [Reboots](#reboots)).
 Changes that build on each other (a package config, then the firewall rule
 that opens its port) are separate transactions, each with its own directory
 and timer, chained with `AFTER`: the later one names the earlier one's
-directory. Stage them together, with the stamps fixed in each `run.sh`, and
-apply in order: `sudo sh ~/.staged-change/stage/<first>/run.sh && sudo sh
-~/.staged-change/stage/<second>/run.sh`. The `&&` matters: a failed first apply has already
+directory. Stage them together, with the stamps fixed in each `apply.sh`, and
+apply in order: `sudo sh ~/.staged-change/stage/<first>/apply.sh && sudo sh
+~/.staged-change/stage/<second>/apply.sh`. The `&&` matters: a failed first apply has already
 rolled back, and the second must not run on top of it.
 
 | Action | Effect on the chain |

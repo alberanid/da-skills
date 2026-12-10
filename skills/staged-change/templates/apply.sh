@@ -1,8 +1,8 @@
 #!/bin/sh
 # Apply step for <name>: copy the staging directory into a fresh transaction
 # directory and apply from there. System scope:
-# sudo sh ~/.staged-change/stage/<name>/run.sh. User scope:
-# sh ~/.staged-change/stage/<name>/run.sh, as the user, from a login session.
+# sudo sh ~/.staged-change/stage/<name>/apply.sh. User scope:
+# sh ~/.staged-change/stage/<name>/apply.sh, as the user, from a login session.
 set -eu
 S='/home/<user>/.staged-change/stage/<name>'
 B='/root/.staged-change/transactions'   # BACKUP_BASE; user scope: /home/<user>/.staged-change/transactions
