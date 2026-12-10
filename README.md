@@ -35,7 +35,8 @@ The agent stages the files and a transaction script (`deploy.py`, or
 which saves the originals, arms a timed rollback (`systemd-run`, or a
 background `sleep` without systemd) before the first write, installs, reloads
 and verifies. Unless the user runs `--accept` within the window, the host
-restores itself. Each mode ends on one `PASS`/`FAIL` line.
+restores itself; `--rollback` restores it at once. Each mode ends on one
+`PASS`/`FAIL` line.
 
 #### Example
 
@@ -76,10 +77,19 @@ If both behave, it gives the accept command, which prints
 ssh -t web1 'sudo python3 /root/.staged-change/transactions/sshd-pw-20261210T091500Z/deploy.py --accept'
 ```
 
+If a check fails, it gives the rollback command instead, which restores the
+original `sshd_config`, reloads `ssh` and prints
+`PASS rolled back; original files restored, invariants match`:
+
+```sh
+ssh -t web1 'sudo python3 /root/.staged-change/transactions/sshd-pw-20261210T091500Z/deploy.py --rollback'
+```
+
 Last, it gives the command that removes the staging directory; the
 transaction directory stays as the rollback copy. Had the change locked you
-out, waiting until 09:26:02 would have restored the original `sshd_config`
-and reloaded `ssh`.
+out, waiting until 09:26:02 would have rolled it back the same way.
+
+#### Files
 
 - [SKILL.md](skills/staged-change/SKILL.md): the steps (stage, apply, read
   back, accept, record).
