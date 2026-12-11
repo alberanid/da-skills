@@ -50,6 +50,13 @@ name them, and change together. Both implement one contract (modes, JSON markers
 lines), and `tests/test_staged_change.py` runs every contract test against
 each variant (Python, dash, BusyBox `sh` when `busybox` is installed) with
 stub `systemctl`/`systemd-run`. A behaviour change lands in both templates
-and in a contract test. Bump
-`version` in `.claude-plugin/plugin.json` on each release, or installed copies
-do not update.
+and in a contract test.
+
+A release bumps `version` in `.claude-plugin/plugin.json` (installed copies
+do not update otherwise) and tags the commit that carries it with an
+annotated `v<version>` tag, from 0.14.0 on:
+
+```sh
+git tag -a v0.14.0 -m 'da-skills 0.14.0'
+git push origin main v0.14.0
+```
