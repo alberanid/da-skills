@@ -28,7 +28,9 @@ POSIX sh variant with the same modes, files and output lines.
   --boot      run at boot while the change is pending: ON_BOOT decides
 
 Every mode ends on one PASS or FAIL line (--apply: Applied); FAIL exits 1.
-The modes that change state also send these lines to syslog (SYSLOG).
+The modes that change state also send these lines to syslog (SYSLOG). Above
+that line, --apply and --rollback list what they did, --status describes the
+state, and the modes a person runs list the commands for the next steps.
 """
 import datetime
 import difflib
@@ -38,6 +40,7 @@ import hashlib
 import json
 import os
 import pwd
+import shlex
 import shutil
 import subprocess
 import sys
@@ -183,6 +186,51 @@ def notify():
         on_rollback(f'{ROOT.name} {MODE}: {last}')
     except Exception as exc:  # noqa: BLE001 - best effort, like syslog
         print(f'on_rollback failed: {type(exc).__name__}: {exc}', file=sys.stderr, flush=True)
+
+
+def as_root():
+    """The prefix for a command that needs this scope's privileges, as the
+    next-step lines print it: sudo in system scope where it is installed."""
+    return 'sudo ' if SCOPE == 'system' and shutil.which('sudo') else ''
+
+
+def command_for(mode, *args, root=True):
+    """The command that runs `mode` of this script on the host."""
+    return ' '.join([as_root() + 'python3' if root else 'python3',
+                     shlex.quote(str(ROOT / SCRIPT)), mode, *args])
+
+
+def next_steps(*steps):
+    """Print (label, command) pairs above the result line. Not in the modes
+    the timer and the boot hook run: nobody reads those as they happen."""
+    steps = [(label, command) for label, command in steps if command]
+    if not steps or MODE in UNATTENDED:
+        return
+    width = max(len(label) for label, _ in steps) + 1
+    print(f'Next, on {HOST}:')
+    for label, command in steps:
+        print(f"  {label + ':':<{width}} {command}")
+
+
+def pending_steps():
+    """The ways out of a pending transaction."""
+    armed = timer_active()
+    next_steps(('accept (keep the change)', command_for('--accept')),
+               ('roll back now', command_for('--rollback')),
+               (f'extend (new {ROLLBACK_AFTER}s window)',
+                command_for('--extend', str(ROLLBACK_AFTER)) if armed else ''),
+               ('status', command_for('--status')))
+
+
+def staging_dir():
+    """The staging directory (STAGE_OUT's parent) while it exists."""
+    stage = Path(STAGE_OUT).parent if STAGE_OUT else None
+    return stage if stage and stage.is_dir() else None
+
+
+def prune_steps(label='remove the staging directory'):
+    stage = staging_dir()
+    next_steps((label, 'rm -r ' + shlex.quote(str(stage)) if stage else ''))
 
 
 def systemctl(*args, check=False):
@@ -389,7 +437,8 @@ def run_tx(directory, *args):
     else:
         raise Fail(f'no deploy.py or deploy.sh in {directory}')
     sys.stdout.flush()
-    return subprocess.run(command, check=False, stdin=subprocess.DEVNULL).returncode == 0
+    return subprocess.run(command, check=False, stdin=subprocess.DEVNULL,
+                          env=dict(os.environ, STAGED_CHANGE_CHAINED='1')).returncode == 0
 
 
 def register():
@@ -555,8 +604,18 @@ def check():
     if problems:
         raise Fail('; '.join(problems))
     validated = sum(1 for spec in FILES.values() if spec.get('validate'))
+    apply_steps(('show what the apply changes', command_for('--diff', root=False)))
     say(f'PASS preflight: {len(FILES)} files match their reviewed base, '
         f'{validated} validated, {len(UNITS)} units active')
+
+
+def apply_steps(*steps):
+    """From the staging directory, with apply.sh next to this script: the
+    apply command, after `steps`."""
+    if ROOT.is_relative_to(BACKUP_BASE) or not (ROOT / 'apply.sh').is_file():
+        return
+    next_steps(*steps, (f'apply (rolls back after {ROLLBACK_AFTER}s unless accepted)',
+                        f"{as_root()}sh {shlex.quote(str(ROOT / 'apply.sh'))}"))
 
 
 def content_diff(live, old, new, secret):
@@ -612,6 +671,7 @@ def diff():
             problems.append('unknown sysctl key: ' + key)
     if problems:
         raise Fail('; '.join(problems))
+    apply_steps()
     say(f'PASS diff: {differ} of {len(FILES)} files differ')
 
 
@@ -635,6 +695,8 @@ def verify():
     save('verified.json', {'at': now(), 'transaction': str(ROOT), 'target': what,
                            'files': {live: stat_of(live) for live in FILES},
                            'units_active': UNITS, 'invariants_unchanged': True})
+    if MODE == '--verify' and not settled():
+        pending_steps()
     say(f'PASS {what}; {len(FILES)} files match staged, invariants unchanged')
 
 
@@ -657,12 +719,15 @@ def apply():
         else:
             previous[live] = None
     created = sorted({str(d) for live in FILES for d in missing_parents(Path(live))}, key=len)
+    saved = sum(1 for copy in previous.values() if copy)
+    print(f'saved originals in {previous_dir}: {saved} copied, {len(FILES) - saved} new')
     save('before.json', {'at': now(), 'previous': previous, 'created_dirs': created,
                          'enablement': {u: enablement(u) for u in ENABLE + DISABLE},
                          'sysctl': {k: sysctl(k) for k in SYSCTL},
                          'invariants': invariants(), 'boot_id': boot_id()})
     try:  # the dead-man's switch goes in before the first write
         timer = arm(ROLLBACK_AFTER, 0)
+        print(f"armed {timer['timer']}.timer: rollback at {timer['rollback_at']}")
     except BaseException:
         shutil.rmtree(previous_dir)
         (ROOT / 'before.json').unlink()
@@ -670,6 +735,7 @@ def apply():
     try:  # and its boot-time half, which a reboot does not clear
         if ON_BOOT != 'off':
             boot_install()
+            print(f'boot hook installed: {boot_paths()[0]} (ON_BOOT={ON_BOOT})')
     except BaseException:
         disarm()
         boot_remove()
@@ -681,22 +747,29 @@ def apply():
         for directory in created:
             Path(directory).mkdir(mode=0o755)
             os.chmod(directory, 0o755)
+            print('created ' + directory)
         for live, spec in FILES.items():
             _write_atomic(Path(live), (ROOT / spec['src']).read_bytes(), spec['mode'],
                           (_uid(spec['owner']), _gid(spec['group'])))
+            print(f"installed {live} ({spec['mode']:04o} {spec['owner']}:{spec['group']})")
         for key, value in SYSCTL.items():
             run('sysctl', '-w', f'{key}={value}')
+            print(f'set sysctl {key}={value}')
         for unit in ENABLE:
             systemctl('enable', unit, check=True)
+            print('enabled ' + unit)
         for unit in DISABLE:
             systemctl('disable', unit, check=True)
+            print('disabled ' + unit)
         for command in RELOAD:
             run(*command)
+            print('ran ' + shlex.join(command))
         verify()
     except BaseException as exc:
         say(f'FAIL apply: {exc}; rolling back now', sys.stderr)
         rollback()
         raise
+    pending_steps()
     say(f"Applied at {now()}; automatic rollback at {timer['rollback_at']} "
         f"({ROLLBACK_AFTER}s after arming) unless accepted ({timer['timer']}.timer)")
 
@@ -733,15 +806,23 @@ def apply_detached():
     try:
         while not result.exists():
             if not apply_running() and not result.exists():
+                follow_steps(log)
                 raise Fail(f'apply ended without a result: see {log} and --status')
             time.sleep(1)
     except KeyboardInterrupt:
+        follow_steps(log)
         print(f'FAIL apply-detached: stopped following; the apply goes on in {APPLY_UNIT}.service, '
               f'output in {log}')
         return 130
     sys.stdout.write(log.read_text())
     code = result.read_text().strip()
     return int(code) if code.isdigit() else 1
+
+
+def follow_steps(log):
+    """How to pick up a detached apply that this session no longer follows."""
+    next_steps(('read its output', f'{as_root()}cat {shlex.quote(str(log))}'),
+               ('status', command_for('--status')))
 
 
 def extend(seconds=None):
@@ -763,6 +844,8 @@ def extend(seconds=None):
     if timer_active(old['timer']):
         raise Fail(f"previous timer still active: {old['timer']}.timer still rolls back "
                    f"at {old.get('rollback_at', 'its original time')}")
+    if not os.environ.get('STAGED_CHANGE_CHAINED'):  # the last in the chain gives them
+        pending_steps()
     say(f"PASS extended: automatic rollback at {new['rollback_at']} unless accepted "
         f"({new['timer']}.timer)")
 
@@ -777,6 +860,8 @@ def accept(by='user'):
     save('ACCEPTED.json', {'at': now(), 'transaction': str(ROOT), 'by': by})
     disarm()
     boot_remove()
+    print(f'rollback copy kept: {ROOT}')
+    prune_steps()
     say('PASS accepted; timed rollback cancelled')
 
 
@@ -787,6 +872,7 @@ def rollback():
     if (ROOT / 'ROLLED_BACK.json').exists():
         disarm()
         boot_remove()
+        prune_steps('unless retrying, remove the staging directory')
         say('PASS already rolled back')
         return
     before = load('before.json')
@@ -806,31 +892,40 @@ def rollback():
     # there to disable, then sysctl, then the files.
     for unit, state in before.get('enablement', {}).items():
         if enablement(unit) != state:
-            systemctl('enable' if state == 'enabled' else 'disable', unit, check=True)
+            verb = 'enable' if state == 'enabled' else 'disable'
+            systemctl(verb, unit, check=True)
+            print(f'{verb}d {unit}')
     for key, value in before.get('sysctl', {}).items():
         run('sysctl', '-w', f'{key}={value}')
+        print(f'set sysctl {key}={value}')
     for live in FILES:
         previous = before['previous'][live]
         if previous is None:
             if os.path.lexists(live):
                 os.unlink(live)
+                print(f'removed {live} (new in this transaction)')
         else:
             _write_atomic(Path(live), (ROOT / 'previous' / previous['copy']).read_bytes(),
                           int(previous['mode'], 8),
                           (_uid(previous['owner']), _gid(previous['group'])))
+            print(f"restored {live} ({previous['mode']} {previous['owner']}:{previous['group']})")
     for directory in reversed(before['created_dirs']):
         try:
             os.rmdir(directory)
+            print('removed ' + directory)
         except OSError:  # not empty: something else uses it now
             pass
     for command in RELOAD if ROLLBACK_RELOAD is None else ROLLBACK_RELOAD:
         run(*command)
+        print('ran ' + shlex.join(command))
     wait_active(UNITS)
     diff = invariant_changes(before)
     save('ROLLED_BACK.json', {'at': now(), 'files_restored': True, 'invariants_differ': diff})
     boot_remove()
     if diff:
         raise Fail('files restored, but invariants differ from before: ' + ', '.join(diff))
+    if MODE != '--apply':  # a failed apply ends on its FAIL line, which says why
+        prune_steps('unless retrying, remove the staging directory')
     say('PASS rolled back; original files restored, invariants match')
 
 
@@ -888,7 +983,44 @@ def status():
              'boot_hook': os.path.lexists(boot_paths()[1]),
              'apply_running': apply_running(), 'apply_exit': int(code) if code.isdigit() else None,
              'after': str(AFTER) if AFTER else None, 'dependents': dependents()}
+    describe(state, timer)
     say('PASS status: ' + json.dumps(state))
+
+
+def describe(state, timer):
+    """--status in words, then the next steps for that state."""
+    markers = state['markers']
+    if 'ROLLED_BACK.json' in markers:
+        phase = f"rolled back at {load('ROLLED_BACK.json')['at']}"
+    elif 'ACCEPTED.json' in markers:
+        accepted = load('ACCEPTED.json')
+        phase = f"accepted at {accepted['at']} by {accepted['by']}"
+    elif 'before.json' in markers:
+        phase = 'applied, waiting for accept or rollback'
+        if 'verified.json' in markers:
+            phase += f"; last verified at {load('verified.json')['at']}"
+    elif state['apply_running']:
+        phase = 'apply running'
+    elif state['apply_exit'] is not None:
+        phase = f"not applied: the apply exited {state['apply_exit']} before any change"
+    else:
+        phase = 'not applied'
+    lines = [('transaction', str(ROOT)), ('state', phase),
+             ('rollback', f"at {state['rollback_at']} ({timer['timer']}.timer)"
+              if state['timer_active'] else 'no timer armed'),
+             ('boot hook', 'installed' if state['boot_hook'] else 'none')]
+    lines += [('after', state['after'])] if state['after'] else []
+    lines += [('dependent', d) for d in state['dependents']]
+    for label, value in lines:
+        print(f"{label + ':':<13}{value}")
+    if 'ROLLED_BACK.json' in markers:
+        prune_steps('unless retrying, remove the staging directory')
+    elif 'ACCEPTED.json' in markers:
+        prune_steps()
+    elif 'before.json' in markers:
+        pending_steps()
+    elif state['apply_running'] or state['apply_exit'] is not None:
+        next_steps(('read its output', f"{as_root()}cat {shlex.quote(str(ROOT / 'apply.log'))}"))
 
 
 MODES = {'--check': check, '--diff': diff, '--apply': apply, '--apply-detached': apply_detached,

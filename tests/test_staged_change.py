@@ -126,6 +126,10 @@ case $1 in
 esac
 '''
 
+STUB_SUDO = r'''#!/bin/sh
+exec "$@"
+'''
+
 STUB_ALERT = r'''#!/bin/sh
 echo "$*" >>"$STUB_STATE/alerts"
 [ ! -e "$STUB_STATE/alert-fails" ] || { echo 'alert: connection refused' >&2; exit 7; }
@@ -137,6 +141,7 @@ class Variant:
 
     NAME = ''
     TEMPLATE = ''
+    INTERPRETER = ''  # how the next-step lines run the script
     SUPPORTS_SLEEP_TIMER = False
 
     def command(self, script, mode):
@@ -152,6 +157,7 @@ class Variant:
 class PythonVariant(Variant):
     NAME = 'deploy.py'
     TEMPLATE = 'deploy.py'
+    INTERPRETER = 'python3'
 
     def command(self, script, mode):
         return [sys.executable, str(script), mode]
@@ -205,6 +211,7 @@ class PythonVariant(Variant):
 class ShVariant(Variant):
     NAME = 'deploy.sh (dash)'
     TEMPLATE = 'deploy.sh'
+    INTERPRETER = 'sh'
     SUPPORTS_SLEEP_TIMER = True
     SHELL = ['dash']
 
@@ -290,7 +297,7 @@ class Shared:
             for name, body in [('systemctl', STUB_SYSTEMCTL), ('systemd-run', STUB_SYSTEMD_RUN),
                                ('checkconf', STUB_CHECKCONF), ('loginctl', STUB_LOGINCTL),
                                ('logger', STUB_LOGGER), ('alert', STUB_ALERT),
-                               ('sysctl', STUB_SYSCTL)]:
+                               ('sysctl', STUB_SYSCTL), ('sudo', STUB_SUDO)]:
                 (self.bin / name).write_text(body)
                 (self.bin / name).chmod(0o755)
             if isinstance(self.variant, BusyBoxVariant):
@@ -545,8 +552,11 @@ class Shared:
             timer = self.marker('timer.json')
             self.assertEqual((timer['timer'], timer['generation'], timer['seconds']),
                              (unit + '-1', 1, 900))
-            self.assertEqual(out, f"PASS extended: automatic rollback at {timer['rollback_at']} "
-                                  f"unless accepted ({unit}-1.timer)\n")
+            self.assertEqual(out.splitlines()[-1],
+                             f"PASS extended: automatic rollback at {timer['rollback_at']} "
+                             f"unless accepted ({unit}-1.timer)")
+            self.assertEqual(self.next_block(out)[2],
+                             ('extend (new 600s window)', self.command_for('--extend', '600')))
             self.assertEqual(self.status()['rollback_at'], timer['rollback_at'])
             self.ok('--extend')
             self.assertEqual(self.armed(), [unit + '-2'])
@@ -669,6 +679,123 @@ class Shared:
                 code, _, err = self.run_mode(*args)
                 self.assertEqual(code, 2, args)
                 self.assertIn('--extend [SECONDS]', err)
+
+        # --- output: progress and next steps -------------------------------------
+
+        def command_for(self, mode, *args, where=None, sudo='sudo '):
+            script = (where or self.root) / self.variant.TEMPLATE
+            return ' '.join([sudo + self.variant.INTERPRETER, str(script), mode, *args])
+
+        def next_block(self, out):
+            """The (label, command) pairs of the last next-steps block, which
+            must end right above the result line."""
+            lines = out.splitlines()
+            start = max(i for i, line in enumerate(lines) if line == f'Next, on {HOST}:')
+            block = lines[start + 1:-1]
+            self.assertTrue(block and all(line.startswith('  ') for line in block), out)
+            return [tuple(part.strip() for part in line.split(': ', 1)) for line in block]
+
+        def with_stage_out(self):
+            stage = Path(self.tmp.name) / 'stage'
+            stage.mkdir()
+            self.cfg['stage_out'] = str(stage / 'out')
+            return stage
+
+        def assert_lines_in_order(self, out, prefixes):
+            lines = out.splitlines()
+            at = [next((i for i, line in enumerate(lines) if line.startswith(prefix)), -1)
+                  for prefix in prefixes]
+            self.assertNotIn(-1, at, out)
+            self.assertEqual(at, sorted(at), out)
+
+        def test_apply_lists_its_steps_and_the_commands_that_settle_it(self):
+            out = self.ok('--apply')
+            self.assert_lines_in_order(out, [
+                f'saved originals in {self.root}/previous: 1 copied, 1 new',
+                f'armed {self.root.name}-rollback.timer: rollback at ',
+                'boot hook installed: ',
+                f'created {self.dropin.parent}',
+                f'installed {self.live} (0644 {OWNER}:{GROUP})',
+                f'installed {self.dropin} (0644 {OWNER}:{GROUP})',
+                'ran ',
+                'PASS staged files installed',
+                f'Next, on {HOST}:'])
+            self.assertEqual(self.next_block(out), [
+                ('accept (keep the change)', self.command_for('--accept')),
+                ('roll back now', self.command_for('--rollback')),
+                ('extend (new 600s window)', self.command_for('--extend', '600')),
+                ('status', self.command_for('--status'))])
+            self.assertTrue(out.splitlines()[-1].startswith('Applied at '), out)
+            self.assertFalse([line for line in self.syslog() if 'Next' in line or 'saved' in line])
+
+        def test_rollback_lists_what_it_restored_and_how_to_prune(self):
+            stage = self.with_stage_out()
+            self.ok('--apply')
+            out = '\n' + self.ok('--rollback')
+            self.assertIn(f'\nrestored {self.live} (0640 {OWNER}:{GROUP})\n', out)
+            self.assertIn(f'\nremoved {self.dropin} (new in this transaction)\n', out)
+            self.assertIn(f'\nremoved {self.dropin.parent}\n', out)
+            self.assertEqual(self.next_block(out), [
+                ('unless retrying, remove the staging directory', f'rm -r {stage}')])
+            self.assertEqual(self.next_block(self.ok('--rollback')), [
+                ('unless retrying, remove the staging directory', f'rm -r {stage}')])
+
+        def test_accept_gives_the_command_that_removes_the_staging_dir(self):
+            stage = self.with_stage_out()
+            self.ok('--apply')
+            out = self.ok('--accept')
+            self.assertIn(f'rollback copy kept: {self.root}\n', out)
+            self.assertEqual(self.next_block(out),
+                             [('remove the staging directory', f'rm -r {stage}')])
+            shutil.rmtree(stage)
+            out = self.ok('--status')
+            self.assertNotIn('Next, on', out)  # nothing left to do
+
+        def test_failed_and_unattended_modes_give_no_next_steps(self):
+            self.with_stage_out()
+            self.ok('--apply')
+            self.assertNotIn('Next, on', self.ok('--expire'))
+            self.root = self.backups / 'app-20261208T120000Z'
+            self.live.write_bytes(b'old\n')
+            self.cfg['target_fails'] = True
+            self.assertNotIn('Next, on', self.fails('--apply', 'service answers 503'))
+
+        def test_verify_and_status_describe_a_pending_change(self):
+            out = self.ok('--status')
+            self.assertIn('\nstate:       not applied\n', out)
+            self.assertNotIn('Next, on', out)
+            self.ok('--apply')
+            self.assertEqual(len(self.next_block(self.ok('--verify'))), 4)
+            out = self.ok('--status')
+            self.assertTrue(out.startswith(f'transaction: {self.root}\n'), out)
+            self.assertRegex(out, r'\nstate: {7}applied, waiting for accept or rollback; '
+                                  r'last verified at \S+\n')
+            self.assertRegex(out, rf'\nrollback: {{4}}at \S+ '
+                                  rf'\({self.root.name}-rollback\.timer\)\n')
+            self.assertIn('\nboot hook:   installed\n', out)
+            self.assertEqual(len(self.next_block(out)), 4)
+            (self.state / f'armed-{self.root.name}-rollback').unlink()  # the timer is gone
+            out = self.ok('--status')
+            self.assertIn('\nrollback:    no timer armed\n', out)
+            self.assertEqual([label for label, _ in self.next_block(out)],
+                             ['accept (keep the change)', 'roll back now', 'status'])
+            self.ok('--accept')
+            out = self.ok('--status')
+            self.assertRegex(out, r'\nstate: {7}accepted at \S+ by user\n')
+            self.assertIn('\nboot hook:   none\n', out)
+            self.assertNotIn('Next, on', out)  # no STAGE_OUT: no staging directory known
+
+        def test_check_and_diff_from_staging_dir_give_the_apply_command(self):
+            staging = Path(self.tmp.name) / 'home' / 'app-stage'
+            self.stage(staging)
+            (staging / 'apply.sh').write_text('')
+            apply = ('apply (rolls back after 600s unless accepted)', f'sudo sh {staging}/apply.sh')
+            _, out, _ = self.run_mode('--check', where=staging)
+            self.assertEqual(self.next_block(out), [
+                ('show what the apply changes', self.command_for('--diff', where=staging, sudo='')),
+                apply])
+            _, out, _ = self.run_mode('--diff', where=staging)
+            self.assertEqual(self.next_block(out), [apply])
 
         # --- expiry --------------------------------------------------------------
 
@@ -841,6 +968,12 @@ class Shared:
             self.assertEqual([c for c in manager if ' --user ' not in c], [])
             self.assertIn(f'loginctl show-user {OWNER} -p Linger --value', self.calls())
             self.assertEqual(self.armed(), [])
+
+        def test_user_scope_next_steps_run_without_sudo(self):
+            self.cfg['scope'] = 'user'
+            out = self.ok('--apply')
+            self.assertEqual(self.next_block(out)[0],
+                             ('accept (keep the change)', self.command_for('--accept', sudo='')))
 
         def test_user_scope_needs_lingering(self):
             self.cfg['scope'] = 'user'
@@ -1374,9 +1507,13 @@ class Shared:
             self.ok('--apply')
             root2, _ = self.stage_dependent()
             self.ok_at(root2, '--apply')
-            self.ok_at(root2, '--extend', '900')
+            out = self.ok_at(root2, '--extend', '900')
             self.assertEqual(self.armed(), [f'{self.root.name}-rollback-1',
                                             f'{root2.name}-rollback-1'])
+            # Only the last transaction, the chain's handle, gives the next steps.
+            self.assertEqual(out.count(f'Next, on {HOST}:'), 1, out)
+            self.assertEqual(self.next_block(out)[0][1],
+                             self.command_for('--accept', where=root2))
 
         def test_chain_apply_needs_first_applied_and_pending(self):
             root2, second = self.stage_dependent()

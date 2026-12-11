@@ -119,6 +119,15 @@ expiry accepts the change if it still verifies. The timer stays even for a
 one-line change. Size the window to the read-back, not to the change. The
 `Applied` line and `out/timer.json` give the rollback time.
 
+Every mode still ends on its result line (`PASS`, `FAIL`, `Applied`). Above
+it, `--apply` and `--rollback` list each step they took, and the modes a
+person runs print, under `Next, on <host>:`, the commands for the next steps
+as they run on the host: accept, roll back now, extend and status while the
+change is pending; after `--accept` or `--rollback`, the `rm -r` of the
+staging directory (known from `STAGE_OUT`). Pass them on in the `ssh` form
+above, with the `!` rule above; they are also what the user has to hand if
+this session is lost.
+
 ## 3. Read back
 
 Verify from your side with read-only commands. The script's `PASS` only proves
@@ -163,7 +172,8 @@ dated evidence: what was verified, from where, and what remains untested.
 Point to the transaction directory as the rollback copy; the host's syslog
 holds every step with its time (`journalctl -t staged-change`, OpenWrt
 `logread -e staged-change`). Give the command that removes the staging
-directory: `ssh <host> 'rm -r ~/.staged-change/stage/<name>'`.
+directory, as the accept printed it: `ssh <host> 'rm -r
+~/.staged-change/stage/<name>'`.
 
 Done when the project's records match the accepted live state, and the report
 lists what remains untested.

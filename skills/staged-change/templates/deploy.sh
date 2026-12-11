@@ -32,7 +32,9 @@
 #   --boot      run at boot while the change is pending: ON_BOOT decides
 #
 # Every mode ends on one PASS or FAIL line (--apply: Applied); FAIL exits 1.
-# The modes that change state also send these lines to syslog (SYSLOG).
+# The modes that change state also send these lines to syslog (SYSLOG). Above
+# that line, --apply and --rollback list what they did, --status describes the
+# state, and the modes a person runs list the commands for the next steps.
 #
 # shellcheck disable=SC2329 # modes are dispatched by name: "${MODE#--}"
 # shellcheck disable=SC2015 # "a && b || err ...": any failed step reports
@@ -196,6 +198,80 @@ notify() {
     on_rollback "$(basename "$ROOT") $MODE: $LAST" </dev/null || echo "on_rollback failed: exit $?" >&2
 }
 
+# The prefix for a command that needs this scope's privileges, as the
+# next-step lines print it: sudo in system scope where it is installed.
+as_root() {
+    if [ "$SCOPE" = system ] && command -v sudo >/dev/null 2>&1; then printf 'sudo '; fi
+}
+
+# $1, quoted for the shell where it needs it.
+shq() {
+    case $1 in
+        '' | *[!A-Za-z0-9._/@%+=:,-]*) printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")" ;;
+        *) printf '%s' "$1" ;;
+    esac
+}
+
+# The command that runs a mode of this script on the host.
+command_for() { # mode [seconds]
+    printf '%ssh %s %s\n' "$(as_root)" "$(shq "$SCRIPT")" "$*"
+}
+
+# Prints "label command" pairs above the result line, leaving out a pair whose
+# command is empty. Not in the modes the timer and the boot hook run: nobody
+# reads those as they happen.
+next_steps() { # label command ...
+    case $MODE in --expire | --boot) return 0 ;; esac
+    _w=0 _label='' _any=''
+    for _a in "$@"; do
+        if [ -z "$_label" ]; then _label=$_a; continue; fi
+        [ -z "$_a" ] || { _any=1; [ ${#_label} -le "$_w" ] || _w=${#_label}; }
+        _label=
+    done
+    [ -n "$_any" ] || return 0
+    echo "Next, on $HOST:"
+    _w=$((_w + 1))
+    for _a in "$@"; do
+        if [ -z "$_label" ]; then _label=$_a; continue; fi
+        [ -z "$_a" ] || printf "  %-${_w}s %s\n" "$_label:" "$_a"
+        _label=
+    done
+}
+
+# The ways out of a pending transaction.
+pending_steps() {
+    _ext=
+    if timer_active; then _ext=$(command_for --extend "$ROLLBACK_AFTER"); fi
+    next_steps 'accept (keep the change)' "$(command_for --accept)" \
+        'roll back now' "$(command_for --rollback)" \
+        "extend (new ${ROLLBACK_AFTER}s window)" "$_ext" \
+        status "$(command_for --status)"
+}
+
+# Removing the staging directory (STAGE_OUT's parent) while it exists.
+prune_steps() { # [label]
+    _rm=
+    if [ -n "$STAGE_OUT" ] && [ -d "$(dirname "$STAGE_OUT")" ]; then
+        _rm="rm -r $(shq "$(dirname "$STAGE_OUT")")"
+    fi
+    next_steps "${1:-remove the staging directory}" "$_rm"
+}
+
+# From the staging directory, with apply.sh next to this script: the apply
+# command, after the pairs given.
+apply_steps() { # [label command]...
+    case $ROOT/ in "$BACKUP_BASE"/*) return 0 ;; esac
+    [ -f "$ROOT/apply.sh" ] || return 0
+    next_steps "$@" "apply (rolls back after ${ROLLBACK_AFTER}s unless accepted)" \
+        "$(as_root)sh $(shq "$ROOT/apply.sh")"
+}
+
+# How to pick up a detached apply that this session no longer follows.
+follow_steps() {
+    next_steps 'read its output' "$(as_root)cat $(shq "$ROOT/apply.log")" \
+        status "$(command_for --status)"
+}
+
 # systemctl and systemd-run against the scope's manager.
 sctl() {
     if [ "$SCOPE" = user ]; then systemctl --user "$@"; else systemctl "$@"; fi
@@ -293,7 +369,8 @@ sysctl_get() {
 }
 
 set_sysctl() { # key value
-    _out=$(sysctl -w "$1=$2" 2>&1 </dev/null) || err "command failed: sysctl -w $1=$2: $_out"
+    _out=$(sysctl -w "$1=$2" 2>&1 </dev/null) || { err "command failed: sysctl -w $1=$2: $_out"; return; }
+    echo "set sysctl $1=$2"
 }
 
 # Calls "$1 key value" for every SYSCTL line; stops at the first failure.
@@ -584,14 +661,15 @@ mklock() {
     echo $$ >"$1/.lock/pid"
 }
 
-# Runs a mode of another transaction's script, its output passed through.
+# Runs a mode of another transaction's script, its output passed through;
+# STAGED_CHANGE_CHAINED tells it that this transaction gives the next steps.
 run_tx() { # dir mode [seconds]
     _dir=$1
     shift
     if [ -f "$_dir/deploy.py" ]; then
-        python3 "$_dir/deploy.py" "$@" </dev/null 9<&-
+        STAGED_CHANGE_CHAINED=1 python3 "$_dir/deploy.py" "$@" </dev/null 9<&-
     elif [ -f "$_dir/deploy.sh" ]; then
-        sh "$_dir/deploy.sh" "$@" </dev/null 9<&-
+        STAGED_CHANGE_CHAINED=1 sh "$_dir/deploy.sh" "$@" </dev/null 9<&-
     else
         echo "no deploy.py or deploy.sh in $_dir"
         return 1
@@ -744,6 +822,7 @@ check() {
     [ -z "$PROBLEMS" ] || { err "$PROBLEMS"; return; }
     _nunits=0
     for _u in $UNITS; do _nunits=$((_nunits + 1)); done
+    apply_steps 'show what the apply changes' "sh $(shq "$SCRIPT") --diff"
     say "PASS preflight: $(count_files) files match their reviewed base, $VALIDATED validated, $_nunits units active"
 }
 
@@ -812,6 +891,7 @@ show_diff() {
     done
     each_sysctl diff_sysctl
     [ -z "$PROBLEMS" ] || { err "$PROBLEMS"; return; }
+    apply_steps
     say "PASS diff: $DIFFER of $(count_files) files differ"
 }
 
@@ -845,12 +925,15 @@ verify() {
     [ -z "$_diff" ] || { err "invariants changed: $_diff"; return; }
     _what=$(check_target) || { err "${_what:-check_target failed}"; return; }
     save verified.json "{\"at\": $(js "$(now)"), \"transaction\": $(js "$ROOT"), \"target\": $(js "$_what"), \"files\": {$FILES_JSON}, \"invariants_unchanged\": true}" || return
+    # A person running --verify on a pending change decides next.
+    if [ "$MODE" = --verify ] && ! settled >/dev/null; then pending_steps; fi
     say "PASS $_what; $(count_files) files match staged, invariants unchanged"
 }
 
 save_previous() { # live src mode owner group base validator
     _idx=$((_idx + 1))
     if [ -e "$1" ]; then
+        _saved=$((_saved + 1))
         _copy=$(printf '%02d' "$_idx")-$(basename "$1")
         cp -p "$1" "$ROOT/previous/$_copy" || { err "cannot copy $1"; return; }
         echo "$1 $(statof "$1") $_copy" >>"$ROOT/previous/index"
@@ -867,7 +950,8 @@ save_previous() { # live src mode owner group base validator
 }
 
 install_file() { # live src mode owner group base validator
-    put "$ROOT/$2" "$1" "$3" "$4" "$5" || err "cannot install $1"
+    put "$ROOT/$2" "$1" "$3" "$4" "$5" || { err "cannot install $1"; return; }
+    echo "installed $1 ($3 $4:$5)"
 }
 
 rec_sysctl() { # key value
@@ -880,16 +964,20 @@ install_all() {
     while IFS= read -r _dir; do
         [ -n "$_dir" ] || continue
         mkdir -m 755 "$_dir" && chmod 755 "$_dir" || { err "cannot create $_dir"; return; }
+        echo "created $_dir"
     done <"$ROOT/previous/created_dirs"
     each_file install_file || return
     each_sysctl set_sysctl || return
     for _u in $ENABLE; do
         _out=$(sctl enable "$_u" 2>&1 </dev/null) || { err "command failed: systemctl enable $_u: $_out"; return; }
+        echo "enabled $_u"
     done
     for _u in $DISABLE; do
         _out=$(sctl disable "$_u" 2>&1 </dev/null) || { err "command failed: systemctl disable $_u: $_out"; return; }
+        echo "disabled $_u"
     done
     _out=$(reload 2>&1) || { err "reload failed: $_out"; return; }
+    echo 'ran reload()'
     verify
 }
 
@@ -901,9 +989,10 @@ apply() {
     mkdir -m 700 "$ROOT/previous" || { err "cannot create $ROOT/previous"; return; }
     : >"$ROOT/previous/index"
     : >"$ROOT/previous/created_dirs.tmp"
-    _idx=0
+    _idx=0 _saved=0
     PREV_JSON=
     each_file save_previous || return
+    echo "saved originals in $ROOT/previous: $_saved copied, $((_idx - _saved)) new"
     # A parent sorts before its subdirectories: create in this order.
     sort -u "$ROOT/previous/created_dirs.tmp" >"$ROOT/previous/created_dirs"
     rm -f "$ROOT/previous/created_dirs.tmp"
@@ -931,6 +1020,8 @@ apply() {
         err "$_e"
         return
     fi
+    timer_rec
+    echo "armed $(timer_name): rollback at $TIMER_AT"
     # And its boot-time half, which a reboot does not clear.
     if [ "$ON_BOOT" != off ] && ! boot_install; then
         _e=$ERR
@@ -941,6 +1032,7 @@ apply() {
         err "$_e"
         return
     fi
+    if [ "$ON_BOOT" != off ]; then echo "boot hook installed: $BOOT_FILE (ON_BOOT=$ON_BOOT)"; fi
     if ! install_all; then
         _e=$ERR
         say "FAIL apply: $_e; rolling back now" >&2
@@ -948,7 +1040,7 @@ apply() {
         err "$_e"
         return
     fi
-    timer_rec
+    pending_steps
     say "Applied at $(now); automatic rollback at $TIMER_AT (${ROLLBACK_AFTER}s after arming) unless accepted ($(timer_name))"
 }
 
@@ -989,6 +1081,7 @@ apply_detached() {
     echo "Apply detached as $_shown; output in $ROOT/apply.log"
     until [ -e "$ROOT/apply.exit" ]; do
         if ! apply_running && [ ! -e "$ROOT/apply.exit" ]; then
+            follow_steps
             err "apply ended without a result: see $ROOT/apply.log and --status"
             return
         fi
@@ -1016,6 +1109,8 @@ extend() {
     arm "$_secs" $((TIMER_GEN + 1)) || return
     disarm "$_old" ||
         { err "previous timer still active: $_old still rolls back at ${_old_at:-its original time}"; return; }
+    # In a chain, the last transaction gives them.
+    [ -n "${STAGED_CHANGE_CHAINED:-}" ] || pending_steps
     timer_rec
     say "PASS extended: automatic rollback at $TIMER_AT unless accepted ($(timer_name))"
 }
@@ -1028,6 +1123,8 @@ accept() { # [by: user (default) or expiry]
     save ACCEPTED.json "{\"at\": $(js "$(now)"), \"transaction\": $(js "$ROOT"), \"by\": $(js "${1:-user}")}" || return
     disarm || return
     boot_remove || return
+    echo "rollback copy kept: $ROOT"
+    prune_steps
     say 'PASS accepted; timed rollback cancelled'
 }
 
@@ -1052,9 +1149,12 @@ rb_check() { # live src ...
 rb_restore() { # live src ...
     prev_of "$1" || return
     if [ "$P_SHA" = - ]; then
-        rm -f "$1" || err "cannot remove $1"
+        [ -e "$1" ] || [ -L "$1" ] || return 0
+        rm -f "$1" || { err "cannot remove $1"; return; }
+        echo "removed $1 (new in this transaction)"
     else
-        put "$ROOT/previous/$P_COPY" "$1" "$P_MODE" "$P_OWNER" "$P_GROUP" || err "cannot restore $1"
+        put "$ROOT/previous/$P_COPY" "$1" "$P_MODE" "$P_OWNER" "$P_GROUP" || { err "cannot restore $1"; return; }
+        echo "restored $1 ($P_MODE $P_OWNER:$P_GROUP)"
     fi
 }
 
@@ -1064,6 +1164,7 @@ rollback() {
     if [ -e "$ROOT/ROLLED_BACK.json" ]; then
         disarm || return
         boot_remove || return
+        prune_steps 'unless retrying, remove the staging directory'
         say 'PASS already rolled back'
         return 0
     fi
@@ -1089,21 +1190,25 @@ EOF
         [ -n "$_u" ] && [ "$(enablement "$_u")" != "$_st" ] || continue
         if [ "$_st" = enabled ]; then _verb=enable; else _verb=disable; fi
         _out=$(sctl "$_verb" "$_u" 2>&1 </dev/null) || { err "command failed: systemctl $_verb $_u: $_out"; return; }
+        echo "${_verb}d $_u"
     done <"$ROOT/previous/enablement"
     while read -r _key _value; do
         [ -z "$_key" ] || set_sysctl "$_key" "$_value" || return
     done <"$ROOT/previous/sysctl"
     each_file rb_restore || return
     sort -r "$ROOT/previous/created_dirs" | while IFS= read -r _dir; do
-        rmdir "$_dir" 2>/dev/null || true # not empty: something else uses it now
+        if rmdir "$_dir" 2>/dev/null; then echo "removed $_dir"; fi # not empty: something else uses it now
     done
     _out=$(rollback_reload 2>&1) || { err "reload failed: $_out"; return; }
+    echo 'ran rollback_reload()'
     wait_units || return
     _diff=$(invariant_changes)
     _list=$(printf '%s' "$_diff" | sed 's/[^,][^,]*/"&"/g; s/" */"/g')
     save ROLLED_BACK.json "{\"at\": $(js "$(now)"), \"files_restored\": true, \"invariants_differ\": [$_list]}" || return
     boot_remove || return
     [ -z "$_diff" ] || { err "files restored, but invariants differ from before: $_diff"; return; }
+    # A failed apply ends on its FAIL line, which says why.
+    [ "$MODE" = --apply ] || prune_steps 'unless retrying, remove the staging directory'
     say 'PASS rolled back; original files restored, invariants match'
 }
 
@@ -1173,7 +1278,50 @@ status() {
     if [ -f "$ROOT/dependents" ]; then
         while IFS= read -r _d; do _deps=${_deps:+$_deps, }$(js "$_d"); done <"$ROOT/dependents"
     fi
+    describe
     say "PASS status: {\"transaction\": $(js "$ROOT"), \"markers\": [$_markers], \"timer_active\": $_active, \"rollback_at\": $_at, \"boot_hook\": $_hook, \"apply_running\": $_running, \"apply_exit\": $_exit, \"after\": $_after, \"dependents\": [$_deps]}"
+}
+
+# The value of string key $2 in JSON marker $1.
+json_str() {
+    sed -n "s/.*\"$2\": \"\([^\"]*\)\".*/\\1/p" "$ROOT/$1" | head -n 1
+}
+
+# --status in words, then the next steps for that state; uses status()'s
+# variables.
+describe() {
+    if [ -e "$ROOT/ROLLED_BACK.json" ]; then
+        _phase="rolled back at $(json_str ROLLED_BACK.json at)"
+    elif [ -e "$ROOT/ACCEPTED.json" ]; then
+        _phase="accepted at $(json_str ACCEPTED.json at) by $(json_str ACCEPTED.json by)"
+    elif [ -e "$ROOT/before.json" ]; then
+        _phase='applied, waiting for accept or rollback'
+        [ ! -e "$ROOT/verified.json" ] || _phase="$_phase; last verified at $(json_str verified.json at)"
+    elif [ "$_running" = true ]; then
+        _phase='apply running'
+    elif [ "$_exit" != null ]; then
+        _phase="not applied: the apply exited $_exit before any change"
+    else
+        _phase='not applied'
+    fi
+    _rb='no timer armed'
+    [ "$_active" != true ] || _rb="at $TIMER_AT ($(timer_name))"
+    _hk=none
+    [ "$_hook" != true ] || _hk=installed
+    printf '%-13s%s\n' transaction: "$ROOT" state: "$_phase" rollback: "$_rb" 'boot hook:' "$_hk"
+    [ -z "$AFTER" ] || printf '%-13s%s\n' after: "$AFTER"
+    if [ -f "$ROOT/dependents" ]; then
+        while IFS= read -r _d; do printf '%-13s%s\n' dependent: "$_d"; done <"$ROOT/dependents"
+    fi
+    if [ -e "$ROOT/ROLLED_BACK.json" ]; then
+        prune_steps 'unless retrying, remove the staging directory'
+    elif [ -e "$ROOT/ACCEPTED.json" ]; then
+        prune_steps
+    elif [ -e "$ROOT/before.json" ]; then
+        pending_steps
+    elif [ "$_running" = true ] || [ "$_exit" != null ]; then
+        next_steps 'read its output' "$(as_root)cat $(shq "$ROOT/apply.log")"
+    fi
 }
 
 guard() {

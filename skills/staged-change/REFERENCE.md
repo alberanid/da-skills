@@ -52,6 +52,37 @@ follower takes an exclusive lock on the transaction directory (`flock`;
 that fires while `--accept` is running waits for it, then finds
 `ACCEPTED.json` and does nothing.
 
+## Output
+
+Every mode ends on one result line, `PASS …` or `FAIL <mode>: …` (`--apply`:
+`Applied at …`), the only lines that go to syslog. Above it:
+
+- `--apply` lists its steps as it takes them: `saved originals in …`,
+  `armed <timer>: rollback at …`, `boot hook installed: …`, `created <dir>`,
+  `installed <live> (<mode> <owner>:<group>)`, `set sysctl k=v`,
+  `enabled`/`disabled <unit>`, `ran <command>` (`ran reload()` in
+  `deploy.sh`); `--rollback` likewise (`restored`, `removed`, `ran`). In a
+  detached apply they are in `apply.log`, the record of how far it got.
+- `--status` describes the state in `label: value` lines (`transaction`,
+  `state`, `rollback`, `boot hook`, `after`, `dependent`) before its JSON
+  line.
+- `Next, on <host>:` followed by indented `<what>: <command>` lines: the
+  commands for the next steps, as they run on the host. Pending (after
+  `--apply`, `--extend`, `--verify`, and in `--status`): accept, roll back
+  now, extend by `ROLLBACK_AFTER` (only while a timer is armed) and status.
+  After `--accept` or `--rollback`: `rm -r` of the staging directory, the
+  parent of `STAGE_OUT`, while it exists (none without `STAGE_OUT`). From the
+  staging directory with `apply.sh` next to the script, `--check` and `--diff`:
+  the `--diff` and `apply.sh` commands. A detached apply this session stopped
+  following: reading `apply.log`, and status.
+
+Commands that need the scope's privileges start with `sudo` in system scope
+when `sudo` is installed (not on OpenWrt; harmless for root), and without it
+in user scope. `--expire` and `--boot` print no next steps (nobody reads them
+as they happen), nor does a failed `--apply` (its `FAIL` line says why), nor
+the earlier transactions that a chained `--extend` runs: the last one, the
+chain's handle, gives them. Plain ASCII, no colour or terminal control.
+
 ## Syslog and alerts
 
 With `SYSLOG` on (the default), every mode that takes the lock sends each of

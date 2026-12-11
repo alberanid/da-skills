@@ -36,7 +36,9 @@ which saves the originals, arms a timed rollback (`systemd-run`, or a
 background `sleep` without systemd) before the first write, installs, reloads
 and verifies. Unless the user runs `--accept` within the window, the host
 restores itself; `--rollback` restores it at once. Each mode ends on one
-`PASS`/`FAIL` line.
+`PASS`/`FAIL` line; above it the script lists the steps it took and the
+commands for the next ones (accept, roll back, extend, remove the staging
+directory).
 
 #### Example
 
@@ -58,27 +60,41 @@ You run it and paste the output:
 
 ```
 Apply detached as sshd-pw-20261210T091500Z-apply.service; output in /root/.staged-change/transactions/sshd-pw-20261210T091500Z/apply.log
+saved originals in /root/.staged-change/transactions/sshd-pw-20261210T091500Z/previous: 1 copied, 0 new
+armed sshd-pw-20261210T091500Z-rollback.timer: rollback at 2026-12-10T09:26:02+00:00
+boot hook installed: /etc/systemd/system/sshd-pw-20261210T091500Z-boot.service (ON_BOOT=rollback)
+installed /etc/ssh/sshd_config (0644 root:root)
+ran systemctl reload ssh
 PASS sshd accepts keys only; 1 files match staged, invariants unchanged
+Next, on web1:
+  accept (keep the change): sudo python3 /root/.staged-change/transactions/sshd-pw-20261210T091500Z/deploy.py --accept
+  roll back now:            sudo python3 /root/.staged-change/transactions/sshd-pw-20261210T091500Z/deploy.py --rollback
+  extend (new 600s window): sudo python3 /root/.staged-change/transactions/sshd-pw-20261210T091500Z/deploy.py --extend 600
+  status:                   sudo python3 /root/.staged-change/transactions/sshd-pw-20261210T091500Z/deploy.py --status
 Applied at 2026-12-10T09:16:02+00:00; automatic rollback at 2026-12-10T09:26:02+00:00 (600s after arming) unless accepted (sshd-pw-20261210T091500Z-rollback.timer)
 ```
 
-The agent reports the state (applied, not accepted) and asks for a read-back
-from outside the host: a new key login works, a password login is refused.
+The commands under `Next, on web1:` settle the transaction from the host
+itself, and are what you have to hand if the session is lost. The agent
+reports the state (applied, not accepted) and asks for a read-back from
+outside the host: a new key login works, a password login is refused.
 
 ```sh
 ssh -o BatchMode=yes web1 true
 ssh -o PubkeyAuthentication=no -o PreferredAuthentications=password web1   # Permission denied (publickey).
 ```
 
-If both behave, it gives the accept command, which prints
-`PASS accepted; timed rollback cancelled`:
+If both behave, it gives the accept command, which ends on
+`PASS accepted; timed rollback cancelled` and prints, above it, the
+`rm -r` that removes the staging directory:
 
 ```sh
 ssh -t web1 'sudo python3 /root/.staged-change/transactions/sshd-pw-20261210T091500Z/deploy.py --accept'
 ```
 
 If a check fails, it gives the rollback command instead, which restores the
-original `sshd_config`, reloads `ssh` and prints
+original `sshd_config` (`restored /etc/ssh/sshd_config (0644 root:root)`),
+reloads `ssh` and ends on
 `PASS rolled back; original files restored, invariants match`:
 
 ```sh
