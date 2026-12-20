@@ -202,9 +202,10 @@ def command_for(mode, *args, root=True):
 
 def next_steps(*steps):
     """Print (label, command) pairs above the result line. Not in the modes
-    the timer and the boot hook run: nobody reads those as they happen."""
+    the timer and the boot hook run, nor in the chained modes they run
+    (STAGED_CHANGE_UNATTENDED): nobody reads those as they happen."""
     steps = [(label, command) for label, command in steps if command]
-    if not steps or MODE in UNATTENDED:
+    if not steps or MODE in UNATTENDED or os.environ.get('STAGED_CHANGE_UNATTENDED'):
         return
     width = max(len(label) for label, _ in steps) + 1
     print(f'Next, on {HOST}:')
@@ -436,9 +437,12 @@ def run_tx(directory, *args):
         command = ['sh', str(directory / 'deploy.sh'), *args]
     else:
         raise Fail(f'no deploy.py or deploy.sh in {directory}')
+    env = dict(os.environ, STAGED_CHANGE_CHAINED='1')
+    if MODE in UNATTENDED:
+        env['STAGED_CHANGE_UNATTENDED'] = '1'
     sys.stdout.flush()
     return subprocess.run(command, check=False, stdin=subprocess.DEVNULL,
-                          env=dict(os.environ, STAGED_CHANGE_CHAINED='1')).returncode == 0
+                          env=env).returncode == 0
 
 
 def register():

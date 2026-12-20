@@ -222,6 +222,7 @@ command_for() { # mode [seconds]
 # reads those as they happen.
 next_steps() { # label command ...
     case $MODE in --expire | --boot) return 0 ;; esac
+    [ -z "${STAGED_CHANGE_UNATTENDED:-}" ] || return 0 # chained from --expire or --boot
     _w=0 _label='' _any=''
     for _a in "$@"; do
         if [ -z "$_label" ]; then _label=$_a; continue; fi
@@ -665,14 +666,17 @@ mklock() {
 }
 
 # Runs a mode of another transaction's script, its output passed through;
-# STAGED_CHANGE_CHAINED tells it that this transaction gives the next steps.
+# STAGED_CHANGE_CHAINED tells it that this transaction gives the next steps,
+# STAGED_CHANGE_UNATTENDED that the timer or the boot hook runs the chain.
 run_tx() { # dir mode [seconds]
     _dir=$1
     shift
+    _unattended=${STAGED_CHANGE_UNATTENDED:-}
+    case $MODE in --expire | --boot) _unattended=1 ;; esac
     if [ -f "$_dir/deploy.py" ]; then
-        STAGED_CHANGE_CHAINED=1 python3 "$_dir/deploy.py" "$@" </dev/null 9<&-
+        STAGED_CHANGE_CHAINED=1 STAGED_CHANGE_UNATTENDED=$_unattended python3 "$_dir/deploy.py" "$@" </dev/null 9<&-
     elif [ -f "$_dir/deploy.sh" ]; then
-        STAGED_CHANGE_CHAINED=1 sh "$_dir/deploy.sh" "$@" </dev/null 9<&-
+        STAGED_CHANGE_CHAINED=1 STAGED_CHANGE_UNATTENDED=$_unattended sh "$_dir/deploy.sh" "$@" </dev/null 9<&-
     else
         echo "no deploy.py or deploy.sh in $_dir"
         return 1

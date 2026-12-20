@@ -1515,6 +1515,28 @@ class Shared:
             self.assertEqual(self.next_block(out)[0][1],
                              self.command_for('--accept', where=root2))
 
+        def test_chain_unattended_rollback_gives_no_next_steps(self):
+            self.with_stage_out()
+            self.ok('--apply')
+            root2, second = self.stage_dependent()
+            self.ok_at(root2, '--apply')
+            # The dependent's --rollback runs inside the timer's --expire (or
+            # the boot hook's --boot): nobody reads its next steps either.
+            out = self.ok('--expire')
+            self.assertNotIn('Next, on', out)
+            self.assertTrue((root2 / 'ROLLED_BACK.json').exists())
+            self.assertFalse(second.exists())
+
+        def test_chain_manual_rollback_gives_each_prune_step(self):
+            stage = self.with_stage_out()
+            self.ok('--apply')
+            root2, _ = self.stage_dependent()
+            self.ok_at(root2, '--apply')
+            out = self.ok('--rollback')
+            self.assertEqual(out.count(f'Next, on {HOST}:'), 2, out)
+            self.assertEqual(self.next_block(out), [
+                ('unless retrying, remove the staging directory', f'rm -r {stage}')])
+
         def test_chain_apply_needs_first_applied_and_pending(self):
             root2, second = self.stage_dependent()
             code, out, _ = self.run_mode('--apply', where=root2)

@@ -79,7 +79,8 @@ Every mode ends on one result line, `PASS …` or `FAIL <mode>: …` (`--apply`:
 Commands that need the scope's privileges start with `sudo` in system scope
 when `sudo` is installed (not on OpenWrt; harmless for root), and without it
 in user scope. `--expire` and `--boot` print no next steps (nobody reads them
-as they happen), nor does a failed `--apply` (its `FAIL` line says why), nor
+as they happen), nor do the dependents they roll back, nor does a failed
+`--apply` (its `FAIL` line says why), nor
 the earlier transactions that a chained `--extend` runs: the last one, the
 chain's handle, gives them. Plain ASCII, no colour or terminal control.
 
