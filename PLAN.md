@@ -92,7 +92,7 @@ reboot, timer and boot-hook behaviour can be rerun on demand; local-only
 until runs are stable, CI later. The harness tests (Other harnesses) are on
 hold meanwhile.
 
-Status 2026-12-20: delivery steps 1 to 4 done. `tests/vm/` holds `runner.py`
+Status 2026-12-20: delivery steps 1 to 5 done. `tests/vm/` holds `runner.py`
 (QEMU/SSH machinery), `envs.py`, `fixtures.py` and `test_vm.py` (the
 scenarios, skipped unless `STAGED_CHANGE_VM` selects an environment).
 `debian13-system` passed in 121 s: thirteen transactions, both variants,
@@ -126,6 +126,12 @@ is BusyBox `syslogd` in `/var/log/messages` across boots, cut at the last
 `syslogd started` line, and doas logs each command there too (the patterns
 exclude themselves). The five-environment matrix (`STAGED_CHANGE_VM=1`)
 passed in 771 s.
+`rocky9` (Rocky 9.9 GenericCloud 20261112.0, SELinux enforcing, platform
+`python3` asserted to be 3.9, both variants, system scope) passed in 293 s
+with the 649 MB download; chosen over Debian 11, past its LTS end
+(2026-08-31). Its checksum file is BSD-style (`SHA256 (<name>) = <digest>`):
+`runner.listed_digest()` reads all four upstream formats, and
+`ChecksumFiles` tests it without a VM, so CI runs it on 3.9 and 3.14.
 
 Layout:
 
@@ -194,8 +200,9 @@ Open:
 
 ## Next steps
 
-1. VM test suite, delivery step 5: a Python 3.9 host (Rocky 9 or Debian 11)
-   for the `deploy.py` floor.
+1. VM test suite, delivery step 6: AGENTS.md (how to run it: the `kvm`
+   group, disk, duration, one environment at a time); the Testing entries
+   point at the suite, with each environment's first passing run and date.
 2. Run the full eval suite (`claude plugin eval . --allow-tools Write Edit
    --no-publish --max-cost-usd 20`) at the start of a fresh usage window:
    SKILL.md changed in 0.14.2.

@@ -66,19 +66,29 @@ def digest(path, algo):
     return h.hexdigest()
 
 
+def listed_digest(sums, name):
+    """The digest a checksum file gives for name: lines '<digest>  <name>',
+    '<digest> *<name>' or BSD '<ALGO> (<name>) = <digest>', or a per-image
+    file holding the digest alone. None if it is not listed."""
+    lines = [line.split() for line in sums.splitlines()
+             if line.strip() and not line.startswith('#')]
+    if len(lines) == 1 and len(lines[0]) == 1:
+        return lines[0][0]
+    for fields in lines:
+        if len(fields) == 4 and fields[1] == f'({name})' and fields[2] == '=':
+            return fields[3]
+        if len(fields) == 2 and fields[1].lstrip('*') == name:
+            return fields[0]
+    return None
+
+
 def fetch_image(env):
     """The cached image and its QEMU format, downloaded again if it no longer
     matches upstream; a .gz image is decompressed next to it."""
     CACHE.mkdir(parents=True, exist_ok=True)
     with urllib.request.urlopen(env.sums_url, timeout=60) as r:
         sums = r.read().decode()
-    # '<digest>  <name>' or, binary mode, '<digest> *<name>'
-    lines = [line.split() for line in sums.splitlines() if line.strip()]
-    if len(lines) == 1 and len(lines[0]) == 1:  # a per-image file: the digest alone
-        expected = lines[0][0]
-    else:
-        expected = next((fields[0] for fields in lines
-                         if fields[-1] in (env.image_name, '*' + env.image_name)), None)
+    expected = listed_digest(sums, env.image_name)
     if not expected:
         raise VMError(f'{env.sums_url} does not list {env.image_name}')
     image = CACHE / env.image_name

@@ -179,6 +179,9 @@ class Shared:
         # the run
 
         def test_scenarios(self):
+            if self.ENV.python:
+                version = self.sh('python3 --version').stdout
+                self.assertTrue(version.startswith(self.ENV.python), version)
             with tempfile.TemporaryDirectory() as out:
                 fixtures.build(self.layout, self.txs.values(), out)
                 self.machine.put(out, self.layout.stage)
@@ -269,6 +272,20 @@ class Shared:
             self.assert_unattended_quiet('boot', self.names('rearm'))
 
 
+class ChecksumFiles(unittest.TestCase):
+    """The checksum-file formats of the upstream images; runs without a VM."""
+
+    def test_formats(self):
+        digest = runner.listed_digest
+        self.assertEqual(digest('abc  a.qcow2\ndef  b.qcow2\n', 'b.qcow2'), 'def')
+        self.assertEqual(digest('abc *a.img.gz\n', 'a.img.gz'), 'abc')  # OpenWrt
+        self.assertEqual(digest('# a.qcow2: 1 bytes\nSHA256 (a.qcow2) = abc\n', 'a.qcow2'),
+                         'abc')  # Rocky
+        self.assertEqual(digest('abc\n', 'a.qcow2'), 'abc')  # Alpine: one file per image
+        self.assertIsNone(digest('abc  b.qcow2\ndef  c.qcow2\n', 'a.qcow2'))
+        self.assertIsNone(digest('SHA256 (b.qcow2) = abc\n', 'a.qcow2'))
+
+
 @unittest.skipUnless(selected('debian13-system'), 'STAGED_CHANGE_VM does not select it')
 class Debian13System(Shared.Guest):
     ENV = envs.ENVS['debian13-system']
@@ -292,6 +309,11 @@ class OpenWrt2512(Shared.Guest):
 @unittest.skipUnless(selected('alpine-3.25'), 'STAGED_CHANGE_VM does not select it')
 class Alpine325(Shared.Guest):
     ENV = envs.ENVS['alpine-3.25']
+
+
+@unittest.skipUnless(selected('rocky9'), 'STAGED_CHANGE_VM does not select it')
+class Rocky9(Shared.Guest):
+    ENV = envs.ENVS['rocky9']
 
 
 if __name__ == '__main__':

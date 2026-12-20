@@ -18,6 +18,7 @@ class Env:
     init: str = 'systemd'
     hostname: str = ''  # `uname -n`; '' means the name (set by cloud-init)
     sudo: str = 'sudo'  # how a cloud image's users run a command as root: sudo or doas
+    python: str = ''  # the guest's `python3 --version` must start with it ('' unchecked)
 
     @property
     def image_name(self):
@@ -57,10 +58,20 @@ def alpine(release):
                sudo='doas')
 
 
+def rocky9(build):
+    image = ('https://dl.rockylinux.org/pub/rocky/9/images/x86_64/'
+             f'Rocky-9-GenericCloud-Base-{build}.x86_64.qcow2')
+    # The deploy.py floor: Rocky 9's platform python3 is 3.9 (supported to 2032).
+    return Env(name='rocky9', image_url=image, sums_url=image + '.CHECKSUM',
+               sums_algo='sha256', memory_mb=1536, login='admin', scope='system',
+               variants=('py', 'sh'), python='Python 3.9.')
+
+
 ENVS = {e.name: e for e in [
     debian13('debian13-system', 'admin', 'system'),
     debian13('debian13-user', 'kim', 'user'),
     openwrt('24.10.8'),
     openwrt('25.12.7'),
     alpine('3.25.1'),
+    rocky9('9.9-20261112.0'),
 ]}
