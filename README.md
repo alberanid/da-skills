@@ -23,7 +23,8 @@ mkdir -p ~/.agents/skills
 ln -s ~/src/da-skills/skills/staged-change ~/.agents/skills/staged-change
 ```
 
-`git pull` updates it. The evals run only under Claude Code.
+`git pull` updates it. The evals ([evals/README.md](evals/README.md)) run only
+under Claude Code.
 
 ## Skills
 
