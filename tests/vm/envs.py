@@ -6,16 +6,18 @@ from dataclasses import dataclass
 class Env:
     name: str
     image_url: str  # a qcow2 cloud image, or (init 'procd') a gzipped raw disk image
-    sums_url: str  # the upstream checksum file that lists the image
+    sums_url: str  # the upstream checksum file that lists the image, or holds its digest alone
     sums_algo: str  # hashlib name of the checksum file's digest
     memory_mb: int
     login: str  # the user that runs the transactions; sudo in system scope
     scope: str  # 'system' or 'user'
     variants: tuple[str, ...]  # 'py' (deploy.py), 'sh' (deploy.sh)
-    # 'systemd': a cloud image set up by cloud-init (key login, sudo, admin).
-    # 'procd': OpenWrt, root with an empty password, LAN on eth0 at 192.168.1.1.
+    # 'systemd', 'openrc': a cloud image set up by cloud-init (key login, sudo,
+    # admin). 'procd': OpenWrt, root with an empty password, LAN on eth0 at
+    # 192.168.1.1.
     init: str = 'systemd'
     hostname: str = ''  # `uname -n`; '' means the name (set by cloud-init)
+    sudo: str = 'sudo'  # how a cloud image's users run a command as root: sudo or doas
 
     @property
     def image_name(self):
@@ -44,9 +46,21 @@ def openwrt(release):
                hostname='OpenWrt')
 
 
+def alpine(release):
+    branch = release.rsplit('.', 1)[0]
+    image = (f'https://dl-cdn.alpinelinux.org/alpine/v{branch}/releases/cloud/'
+             f'alpine-{release}-x86_64-cloudinit-r0.qcow2')
+    # deploy.py needs systemd: OpenRC hosts run deploy.sh.
+    return Env(name=f'alpine-{branch}', image_url=image, sums_url=image + '.sha512',
+               sums_algo='sha512', memory_mb=512, login='admin', scope='system',
+               variants=('sh',), init='openrc', hostname=f'alpine{branch.replace(".", "")}',
+               sudo='doas')
+
+
 ENVS = {e.name: e for e in [
     debian13('debian13-system', 'admin', 'system'),
     debian13('debian13-user', 'kim', 'user'),
     openwrt('24.10.8'),
     openwrt('25.12.7'),
+    alpine('3.25.1'),
 ]}

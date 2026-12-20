@@ -26,10 +26,15 @@ SSH_OPTS = ['-o', 'StrictHostKeyChecking=no', '-o', 'UserKnownHostsFile=/dev/nul
             '-o', 'ServerAliveCountMax=3']
 ADMIN = 'admin'  # cloud images: the sudo user that inspects the guest
 BOOT_TIMEOUT = 300  # seconds from QEMU start or reboot to a working SSH login
-# OpenWrt: procd logs this once every boot script has run (the boot hooks
-# start their --boot in the background, so also wait for those to end).
-PROCD_DONE = ("logread | grep -q -- '- init complete -' && "
-              "! ps w | grep -v grep | grep -q -- ' --boot'")
+# Without systemd: boot is done when the init system has run every boot
+# script and the boot hooks' --boot, which they start in the background, ended.
+NO_BOOT_RUNNING = "! ps w | grep -v grep | grep -q -- ' --boot'"
+BOOT_DONE = {
+    'procd': "logread | grep -q -- '- init complete -' && " + NO_BOOT_RUNNING,
+    # OpenRC: the default runlevel's run, whose last service (local) runs the
+    # local.d hooks, has ended.
+    'openrc': "! ps w | grep -v grep | grep -q '/sbin/openrc default' && " + NO_BOOT_RUNNING,
+}
 
 
 class VMError(Exception):
@@ -39,7 +44,7 @@ class VMError(Exception):
 def missing_tools(env):
     """Host commands the runner needs for env that are not installed."""
     missing = [x for x in (QEMU, 'qemu-img', 'ssh', 'ssh-keygen', 'tar') if not shutil.which(x)]
-    if env.init == 'systemd' and not seed_tool():
+    if env.init != 'procd' and not seed_tool():
         missing.append('cloud-localds, genisoimage, mkisofs or xorriso')
     if not os.access('/dev/kvm', os.R_OK | os.W_OK):
         missing.append('/dev/kvm (read-write: the kvm group)')
@@ -68,8 +73,12 @@ def fetch_image(env):
     with urllib.request.urlopen(env.sums_url, timeout=60) as r:
         sums = r.read().decode()
     # '<digest>  <name>' or, binary mode, '<digest> *<name>'
-    expected = next((line.split()[0] for line in sums.splitlines()
-                     if line.split()[-1:] in ([env.image_name], ['*' + env.image_name])), None)
+    lines = [line.split() for line in sums.splitlines() if line.strip()]
+    if len(lines) == 1 and len(lines[0]) == 1:  # a per-image file: the digest alone
+        expected = lines[0][0]
+    else:
+        expected = next((fields[0] for fields in lines
+                         if fields[-1] in (env.image_name, '*' + env.image_name)), None)
     if not expected:
         raise VMError(f'{env.sums_url} does not list {env.image_name}')
     image = CACHE / env.image_name
@@ -168,11 +177,19 @@ class Machine:
             users.append((ADMIN, True))
         user_data = ['#cloud-config', f'hostname: {self.env.host}', 'users:']
         for name, sudo in users:
-            user_data += [f'  - name: {name}', '    shell: /bin/bash', '    lock_passwd: true',
+            # No password either way; but OpenSSH without PAM (Alpine) refuses a
+            # key login to a locked ('!') account, so there it is '*' instead.
+            lock = (['    lock_passwd: false', "    hashed_passwd: '*'"]
+                    if self.env.init == 'openrc' else ['    lock_passwd: true'])
+            user_data += [f'  - name: {name}', '    shell: /bin/sh', *lock,
                           f'    ssh_authorized_keys: ["{key}"]']
-            user_data += ['    sudo: ALL=(ALL) NOPASSWD:ALL'] if sudo else []
+            if sudo:
+                user_data += ([f'    doas: ["permit nopass {name}"]'] if self.env.sudo == 'doas'
+                              else ['    sudo: ALL=(ALL) NOPASSWD:ALL'])
         if self.env.scope == 'user':
             user_data += ['runcmd:', f'  - [loginctl, enable-linger, {self.env.login}]']
+        if self.env.init == 'openrc':  # the local.d boot hook needs the local service
+            user_data += ['runcmd:', '  - [rc-update, add, local, default]']
         meta_data = f'instance-id: {self.env.name}\nlocal-hostname: {self.env.host}\n'
         (self.run_dir / 'user-data').write_text('\n'.join(user_data) + '\n')
         (self.run_dir / 'meta-data').write_text(meta_data)
@@ -216,11 +233,11 @@ class Machine:
         return result
 
     def root(self, command, check=True, timeout=120, stdin=None):
-        """Run a shell command as root: ADMIN's sudo, or the root login."""
+        """Run a shell command as root: ADMIN's sudo (or doas), or the root login."""
         if self.procd:
             return self.ssh(command, check=check, timeout=timeout, stdin=stdin)
-        return self.ssh(f'sudo sh -c {shlex.quote(command)}', check=check, timeout=timeout,
-                        admin=True, stdin=stdin)
+        return self.ssh(f'{self.env.sudo} sh -c {shlex.quote(command)}', check=check,
+                        timeout=timeout, admin=True, stdin=stdin)
 
     def put(self, local, remote):
         """Copy the contents of a local directory into a guest directory."""
@@ -248,11 +265,11 @@ class Machine:
             time.sleep(2)
         else:
             raise VMError(f'no SSH on a new boot within {BOOT_TIMEOUT}s: see {self.serial}')
-        if not self.procd:
+        if self.env.init == 'systemd':
             self.root('systemctl is-system-running --wait', check=False, timeout=BOOT_TIMEOUT)
             return current
         while time.monotonic() < deadline:
-            if self.ssh(PROCD_DONE, check=False, timeout=15).returncode == 0:
+            if self.root(BOOT_DONE[self.env.init], check=False, timeout=15).returncode == 0:
                 return current
             time.sleep(2)
         raise VMError(f'boot scripts still running after {BOOT_TIMEOUT}s: see {self.serial}')
@@ -261,7 +278,8 @@ class Machine:
         old = self.boot_id()
         if not old:
             raise VMError('guest unreachable before reboot')
-        self.root('reboot' if self.procd else 'systemctl reboot', check=False, timeout=30)
+        self.root('systemctl reboot' if self.env.init == 'systemd' else 'reboot', check=False,
+                  timeout=30)
         return self.wait_boot(old)
 
     def collect(self, paths):

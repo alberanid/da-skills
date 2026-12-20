@@ -84,7 +84,7 @@ class Shared:
                         cls.machine.root('logread >/tmp/logread.txt', check=False)
                     cls.machine.collect([layout.base, layout.stage, layout.alerts,
                                          layout.unit_dir, '/etc/rc.d', '/var/log/journal',
-                                         '/tmp/logread.txt'])
+                                         '/tmp/logread.txt', '/var/log/messages'])
                     print(f'\n{cls.ENV.name}: kept {cls.machine.run_dir}')
             finally:
                 cls.machine.stop()
@@ -121,6 +121,12 @@ class Shared:
             """The staged-change syslog lines (OpenWrt's logd: this boot only)."""
             if self.layout.procd:
                 return self.machine.root('logread -e staged-change').stdout
+            if not self.layout.systemd:  # BusyBox syslogd: /var/log/messages, every boot
+                # [s]: doas logs this command too, which must not match
+                start = "/syslogd [s]tarted: BusyBox/ { n = NR } " if this_boot else ''
+                return self.machine.root(
+                    f"awk '{start}{{ l[NR] = $0 }} END {{ for (i = n + 0; i <= NR; i++) "
+                    "print l[i] }' /var/log/messages | grep 'staged-change: '", check=False).stdout
             return self.machine.root('journalctl --no-pager -o cat -t staged-change'
                                      + (' -b' if this_boot else '')).stdout
 
@@ -157,8 +163,8 @@ class Shared:
         def assert_unattended_quiet(self, kind, names):
             """No next-step block in the output of the timer ('rollback') or
             the boot hook ('boot'): their units' journal, or the log files
-            the sleep timer and the rc.d hook write."""
-            if self.layout.procd:
+            the sleep timer and the rc.d or local.d hook write."""
+            if not self.layout.systemd:
                 logs = ' '.join(f'{self.layout.tx_dir(self.txs[n])}/{kind}.log' for n in names)
                 out = self.machine.root(f'cat {logs} 2>/dev/null', check=False).stdout
             else:
@@ -281,6 +287,11 @@ class OpenWrt2410(Shared.Guest):
 @unittest.skipUnless(selected('openwrt-25.12'), 'STAGED_CHANGE_VM does not select it')
 class OpenWrt2512(Shared.Guest):
     ENV = envs.ENVS['openwrt-25.12']
+
+
+@unittest.skipUnless(selected('alpine-3.25'), 'STAGED_CHANGE_VM does not select it')
+class Alpine325(Shared.Guest):
+    ENV = envs.ENVS['alpine-3.25']
 
 
 if __name__ == '__main__':

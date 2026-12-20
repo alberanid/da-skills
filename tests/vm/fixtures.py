@@ -6,7 +6,7 @@ file in <app>/<name>.conf, or with `timer` set a real timer unit
 <name>.timer whose OnCalendar goes from hourly to every 15 minutes, reloaded
 and restarted on apply and on rollback. It is staged as the skill stages it
 (script, staged file and a filled apply.sh in ~/.staged-change/stage/<name>)
-and applied with apply.sh: `sudo sh` in system scope, `sh` as the user in
+and applied with apply.sh: `sudo sh` (or `doas sh`) in system scope, `sh` as the user in
 user scope.
 """
 import hashlib
@@ -63,16 +63,18 @@ class Layout:
         self.env, self.stamp = env, stamp
         self.user = env.scope == 'user'
         self.procd = env.init == 'procd'
+        self.systemd = env.init == 'systemd'
         home = '/root' if env.login == 'root' else f'/home/{env.login}'
         self.stage = f'{home}/.staged-change/stage'
         self.base = f'{home}/.staged-change/transactions' if self.user else (
             '/root/.staged-change/transactions')
         self.app_dir = f'{home}/.config/app' if self.user else '/etc/app'
         self.unit_dir = (f'{home}/.config/systemd/user' if self.user
-                         else '/etc/init.d' if self.procd else '/etc/systemd/system')
+                         else '/etc/systemd/system' if self.systemd
+                         else '/etc/init.d' if self.procd else '/etc/local.d')
         self.alerts = f'{home}/alerts.log' if self.user else '/root/alerts.log'
         self.owner = env.login if self.user else 'root'
-        self.sudo = '' if self.user or env.login == 'root' else 'sudo '
+        self.sudo = '' if self.user or env.login == 'root' else env.sudo + ' '
         self.systemctl = 'systemctl --user' if self.user else 'systemctl'
 
     def live(self, tx):
@@ -116,7 +118,7 @@ def render(layout, tx):
         'enable': [], 'disable': [], 'sysctl': {},
         'after': f'{layout.base}/{tx.after}-{layout.stamp}' if tx.after else None,
     }
-    if layout.procd:
+    if not layout.systemd:
         cfg['supervisor'] = 'none'  # the background sleep timer
     body = variant.render(cfg)
     if tx.variant == 'py':

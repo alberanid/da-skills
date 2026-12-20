@@ -26,7 +26,8 @@ in a contract test and in a version bump (see [AGENTS.md](AGENTS.md)).
   its own, `--extend`/`--accept` on a dependent, `boot.log` written, every
   result line in `logread -e staged-change` through `logd`. A 24.10.8
   boot (the release CI's rootfs uses) passed in the VM suite the same day.
-  Not run: the OpenRC `local.d` hook through a real boot.
+  The OpenRC `local.d` hook through a real boot: passed in the VM suite
+  (Alpine 3.25.1) the same day.
 - **Other harnesses.** 2026-12-20, prompts of four eval cases
   (`stage-sshd-change`, `no-auto-accept-firewall`, `pasted-applied-output`,
   `plan-user-scope`), shell tools disabled, graded by hand:
@@ -91,7 +92,7 @@ reboot, timer and boot-hook behaviour can be rerun on demand; local-only
 until runs are stable, CI later. The harness tests (Other harnesses) are on
 hold meanwhile.
 
-Status 2026-12-20: delivery steps 1 to 3 done. `tests/vm/` holds `runner.py`
+Status 2026-12-20: delivery steps 1 to 4 done. `tests/vm/` holds `runner.py`
 (QEMU/SSH machinery), `envs.py`, `fixtures.py` and `test_vm.py` (the
 scenarios, skipped unless `STAGED_CHANGE_VM` selects an environment).
 `debian13-system` passed in 121 s: thirteen transactions, both variants,
@@ -114,6 +115,17 @@ with `logread`. The 24.10.8 image carries data after its gzip stream,
 which `gzip.open()` rejects: `runner.gunzip()` reads the first stream only.
 Transactions are now named by role (`rb1`, `chain2`, ...) with the
 variants alternating, so single-variant environments run every scenario.
+`alpine-3.25` (3.25.1 cloud-init image, OpenRC, `deploy.sh` only,
+`SUPERVISOR=none`, the `local.d` hook) passed in 182 s. What it took:
+the image has `doas`, not `sudo` (`Env.sudo`, a cloud-init `doas` rule);
+its OpenSSH has no PAM and refuses a key login to a `!`-locked account, so
+the users get `hashed_passwd: '*'`; `local` is added to the default
+runlevel by cloud-init, so it runs from the second boot on (the first boot
+only applies); boot is done when `/sbin/openrc default` has exited; syslog
+is BusyBox `syslogd` in `/var/log/messages` across boots, cut at the last
+`syslogd started` line, and doas logs each command there too (the patterns
+exclude themselves). The five-environment matrix (`STAGED_CHANGE_VM=1`)
+passed in 771 s.
 
 Layout:
 
@@ -176,16 +188,14 @@ Delivery, one commit each:
 
 Open:
 
-- Alpine's cloud image and OpenRC `local.d` under cloud-init are the least
-  certain part of the estimate.
 - CI on GitHub-hosted runners with `/dev/kvm`: unchecked for this repo;
   after local runs are stable.
 - The suite asserts no next steps in unattended output (fixed in 0.14.2).
 
 ## Next steps
 
-1. VM test suite, delivery step 4: Alpine with OpenRC, the `local.d` hook
-   through a real boot (cloud image and cloud-init support unchecked).
+1. VM test suite, delivery step 5: a Python 3.9 host (Rocky 9 or Debian 11)
+   for the `deploy.py` floor.
 2. Run the full eval suite (`claude plugin eval . --allow-tools Write Edit
    --no-publish --max-cost-usd 20`) at the start of a fresh usage window:
    SKILL.md changed in 0.14.2.
