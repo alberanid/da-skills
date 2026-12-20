@@ -24,9 +24,9 @@ in a contract test and in a version bump (see [AGENTS.md](AGENTS.md)).
   `deploy.sh` with `SUPERVISOR=none`: the `rc.d` S99 hook rolled back at
   boot, `rearm` as above, an `AFTER` chain in reverse, the `sleep` timer on
   its own, `--extend`/`--accept` on a dependent, `boot.log` written, every
-  result line in `logread -e staged-change` through `logd`. Not run: a
-  24.10 boot (the release CI's rootfs uses), the OpenRC `local.d` hook
-  through a real boot.
+  result line in `logread -e staged-change` through `logd`. A 24.10.8
+  boot (the release CI's rootfs uses) passed in the VM suite the same day.
+  Not run: the OpenRC `local.d` hook through a real boot.
 - **Other harnesses.** 2026-12-20, prompts of four eval cases
   (`stage-sshd-change`, `no-auto-accept-firewall`, `pasted-applied-output`,
   `plan-user-scope`), shell tools disabled, graded by hand:
@@ -91,7 +91,7 @@ reboot, timer and boot-hook behaviour can be rerun on demand; local-only
 until runs are stable, CI later. The harness tests (Other harnesses) are on
 hold meanwhile.
 
-Status 2026-12-20: delivery steps 1 and 2 done. `tests/vm/` holds `runner.py`
+Status 2026-12-20: delivery steps 1 to 3 done. `tests/vm/` holds `runner.py`
 (QEMU/SSH machinery), `envs.py`, `fixtures.py` and `test_vm.py` (the
 scenarios, skipped unless `STAGED_CHANGE_VM` selects an environment).
 `debian13-system` passed in 121 s: thirteen transactions, both variants,
@@ -106,6 +106,14 @@ discover` imports and skips them; `runner.py` is the machinery.
 inspects) and `debian13-system` passed together in 263 s
 (`STAGED_CHANGE_VM=1`), each with a real timer unit (`OnCalendar`)
 reloaded on rollback; the 60 s timers fire with no SSH session open.
+`openwrt-24.10` (24.10.8) and `openwrt-25.12` (25.12.7) passed, 162 s
+each: `deploy.sh` only, `SUPERVISOR=none`, the `rc.d` hook, root with an
+empty password through `SSH_ASKPASS`, the LAN's 192.168.1.1 on slirp's
+network; unattended output checked in `boot.log`/`rollback.log`, syslog
+with `logread`. The 24.10.8 image carries data after its gzip stream,
+which `gzip.open()` rejects: `runner.gunzip()` reads the first stream only.
+Transactions are now named by role (`rb1`, `chain2`, ...) with the
+variants alternating, so single-variant environments run every scenario.
 
 Layout:
 
@@ -176,9 +184,8 @@ Open:
 
 ## Next steps
 
-1. VM test suite, delivery step 3: OpenWrt 24.10 and 25.12 (no cloud-init:
-   root over SSH with an empty password through `SSH_ASKPASS`, a raw `.img.gz`
-   image, `deploy.sh` only, `logread` in place of `journalctl`).
+1. VM test suite, delivery step 4: Alpine with OpenRC, the `local.d` hook
+   through a real boot (cloud image and cloud-init support unchecked).
 2. Run the full eval suite (`claude plugin eval . --allow-tools Write Edit
    --no-publish --max-cost-usd 20`) at the start of a fresh usage window:
    SKILL.md changed in 0.14.2.

@@ -4,7 +4,8 @@ Skipped unless STAGED_CHANGE_VM is '1' (every environment) or a
 comma-separated list of names from envs.ENVS; needs QEMU/KVM. Run from the
 repository root:
 
-    STAGED_CHANGE_VM=debian13-system python3 -m unittest discover -s tests -p test_vm.py -v
+    STAGED_CHANGE_VM=debian13-system,openwrt-25.12 \
+        python3 -m unittest discover -s tests -p test_vm.py -v
 
 One guest per environment, every scenario on it at once: the transactions
 are applied, two reboots and one 60 s timer later each one's state is
@@ -29,23 +30,24 @@ def selected(name):
     return SELECTED == '1' or name in SELECTED.split(',')
 
 
-def transactions():
-    """Every scenario's transactions, in apply order (a base before its dependents)."""
+def transactions(env):
+    """Every scenario's transactions, in apply order (a base before its
+    dependents). The variants alternate where the environment has both."""
+    a, b = env.variants[0], env.variants[-1]
+    timer = env.init == 'systemd'  # a timer unit change where there are units
     return [
-        # a timer unit change, rolled back and reloaded by the boot hook, with
-        # the on_rollback() alert
-        Tx('rb-py', 'py', timer=True), Tx('rb-sh', 'sh', timer=True),
+        # rolled back by the boot hook, with the on_rollback() alert
+        Tx('rb1', a, timer=timer), Tx('rb2', b, timer=timer),
         # re-armed on the first boot, rolled back on the second
-        Tx('rearm-py', 'py', on_boot='rearm'), Tx('rearm-sh', 'sh', on_boot='rearm'),
+        Tx('rearm1', a, on_boot='rearm'), Tx('rearm2', b, on_boot='rearm'),
         # re-armed on the first boot, then accepted: the second boot changes nothing
-        Tx('keep-py', 'py', on_boot='rearm'), Tx('keep-sh', 'sh', on_boot='rearm'),
-        # a chain of mixed variants, rolled back at boot dependents first
-        Tx('chain1-py', 'py'), Tx('chain2-sh', 'sh', after='chain1-py'),
-        Tx('chain3-py', 'py', after='chain2-sh'),
+        Tx('keep1', a, on_boot='rearm'), Tx('keep2', b, on_boot='rearm'),
+        # a chain, rolled back at boot dependents first
+        Tx('chain1', a), Tx('chain2', b, after='chain1'), Tx('chain3', a, after='chain2'),
         # --extend and --accept on the dependent act on its base too
-        Tx('ext1-sh', 'sh'), Tx('ext2-py', 'py', after='ext1-sh'),
+        Tx('ext1', b), Tx('ext2', a, after='ext1'),
         # the timer fires with nobody logged in
-        Tx('timer-py', 'py', window=TIMER_WINDOW), Tx('timer-sh', 'sh', window=TIMER_WINDOW),
+        Tx('timer1', a, window=TIMER_WINDOW), Tx('timer2', b, window=TIMER_WINDOW),
     ]
 
 
@@ -59,12 +61,12 @@ class Shared:
 
         @classmethod
         def setUpClass(cls):
-            missing = runner.missing_tools()
+            missing = runner.missing_tools(cls.ENV)
             if missing:
                 raise unittest.SkipTest('missing: ' + ', '.join(missing))
             stamp = datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')
             cls.layout = fixtures.Layout(cls.ENV, stamp)
-            cls.txs = {tx.name: tx for tx in transactions() if tx.variant in cls.ENV.variants}
+            cls.txs = {tx.name: tx for tx in transactions(cls.ENV)}
             cls.machine = runner.Machine(cls.ENV, stamp)
             cls.passed = False
             try:
@@ -78,8 +80,11 @@ class Shared:
             try:
                 if not cls.passed:
                     layout = cls.layout
+                    if layout.procd:  # logd keeps the log in memory only
+                        cls.machine.root('logread >/tmp/logread.txt', check=False)
                     cls.machine.collect([layout.base, layout.stage, layout.alerts,
-                                         layout.unit_dir, '/var/log/journal'])
+                                         layout.unit_dir, '/etc/rc.d', '/var/log/journal',
+                                         '/tmp/logread.txt'])
                     print(f'\n{cls.ENV.name}: kept {cls.machine.run_dir}')
             finally:
                 cls.machine.stop()
@@ -97,7 +102,7 @@ class Shared:
             return json.loads(line[-1][len('PASS status: '):])
 
         def live(self, name):
-            return self.sh(f'sudo cat {self.layout.live(self.txs[name])}', admin=True).stdout
+            return self.machine.root(f'cat {self.layout.live(self.txs[name])}').stdout
 
         def calendar(self, name):
             """The loaded OnCalendar of a timer transaction's unit."""
@@ -105,16 +110,19 @@ class Shared:
             return self.sh(f'{self.layout.systemctl} show {unit} -p TimersCalendar --value').stdout
 
         def alerts(self):
-            return self.sh(f'sudo cat {self.layout.alerts}', check=False, admin=True).stdout
+            return self.machine.root(f'cat {self.layout.alerts}', check=False).stdout
 
         def mode(self, name, mode, *args):
             result = self.sh(self.layout.command(self.txs[name], mode, *args), check=False)
             self.assertEqual(result.returncode, 0, f'{name} {mode}: {result.stdout}{result.stderr}')
             return result.stdout
 
-        def journal(self, *args):
-            return self.sh('sudo journalctl --no-pager -o cat ' + ' '.join(args),
-                           admin=True).stdout
+        def syslog(self, this_boot=False):
+            """The staged-change syslog lines (OpenWrt's logd: this boot only)."""
+            if self.layout.procd:
+                return self.machine.root('logread -e staged-change').stdout
+            return self.machine.root('journalctl --no-pager -o cat -t staged-change'
+                                     + (' -b' if this_boot else '')).stdout
 
         def assert_rolled_back(self, name):
             with self.subTest(rolled_back=name):
@@ -146,13 +154,18 @@ class Shared:
                 self.assertFalse(state['boot_hook'])
                 self.assertEqual(self.live(name), self.txs[name].new)
 
-        def assert_unattended_quiet(self, units):
-            """No next-step block in the output of the timer and boot units."""
-            out = self.journal(*self.layout.journal_units(units))
+        def assert_unattended_quiet(self, kind, names):
+            """No next-step block in the output of the timer ('rollback') or
+            the boot hook ('boot'): their units' journal, or the log files
+            the sleep timer and the rc.d hook write."""
+            if self.layout.procd:
+                logs = ' '.join(f'{self.layout.tx_dir(self.txs[n])}/{kind}.log' for n in names)
+                out = self.machine.root(f'cat {logs} 2>/dev/null', check=False).stdout
+            else:
+                units = [f'{n}-{self.layout.stamp}-{kind}.service' for n in names]
+                out = self.machine.root('journalctl --no-pager -o cat '
+                                        + ' '.join(self.layout.journal_units(units))).stdout
             self.assertNotIn('Next, on', out)
-
-        def tx_units(self, suffix, names):
-            return [f'{name}-{self.layout.stamp}-{suffix}' for name in names]
 
         def names(self, prefix):
             return [n for n in self.txs if n.startswith(prefix)]
@@ -175,7 +188,7 @@ class Shared:
                 applied[name] = time.monotonic()
             for name in self.txs:
                 self.assert_pending(name)
-            syslog = self.journal('-t staged-change')
+            syslog = self.syslog()
             for name in self.txs:
                 with self.subTest(syslog=name):
                     self.assertIn(f'{name}-{self.layout.stamp} --apply: Applied at', syslog)
@@ -191,16 +204,16 @@ class Shared:
             type(self).passed = True
 
         def extend_and_accept_dependent(self):
-            before = self.status('ext1-sh')['rollback_at']
-            self.mode('ext2-py', '--extend', '600')
-            self.assertNotEqual(self.status('ext1-sh')['rollback_at'], before)
-            self.assert_pending('ext1-sh')
-            self.mode('ext2-py', '--accept')
-            self.assert_accepted('ext1-sh')
-            self.assert_accepted('ext2-py')
+            before = self.status('ext1')['rollback_at']
+            self.mode('ext2', '--extend', '600')
+            self.assertNotEqual(self.status('ext1')['rollback_at'], before)
+            self.assert_pending('ext1')
+            self.mode('ext2', '--accept')
+            self.assert_accepted('ext1')
+            self.assert_accepted('ext2')
 
         def timer_expires(self, applied):
-            timers = self.names('timer-')
+            timers = self.names('timer')
             # No SSH session while the timers are due: in user scope only the
             # lingering user manager is left to run them.
             due = max(applied[n] for n in timers) + TIMER_WINDOW + 10
@@ -215,39 +228,39 @@ class Shared:
                 self.assert_rolled_back(name)
                 with self.subTest(alert=name):
                     self.assertIn(f'{name}-{self.layout.stamp} --expire: PASS rolled back', alerts)
-            self.assert_unattended_quiet(self.tx_units('rollback.service', timers))
+            self.assert_unattended_quiet('rollback', timers)
 
         def first_boot(self):
-            rolled_back = self.names('rb-') + self.names('chain')
+            rolled_back = self.names('rb') + self.names('chain')
             for name in rolled_back:
                 self.assert_rolled_back(name)
             alerts = self.alerts()
-            for name in self.names('rb-') + ['chain1-py']:
+            for name in self.names('rb') + ['chain1']:
                 with self.subTest(alert=name):
                     self.assertIn(f'{name}-{self.layout.stamp} --boot: PASS rolled back', alerts)
             order = [m.group(1) for m in re.finditer(
-                rf'^(chain\d)-\S+-{self.layout.stamp} --\w+: PASS rolled back',
-                self.journal('-b', '-t staged-change'), re.M)]
+                rf'(chain\d)-{self.layout.stamp} --\w+: PASS rolled back',
+                self.syslog(this_boot=True))]
             self.assertEqual(order, ['chain3', 'chain2', 'chain1'])
-            for name in self.names('rearm-') + self.names('keep-'):
+            for name in self.names('rearm') + self.names('keep'):
                 self.assert_pending(name)
             for name in self.names('ext'):
                 self.assert_accepted(name)
-            self.assert_unattended_quiet(self.tx_units('boot.service', self.txs))
-            for name in self.names('keep-'):
+            self.assert_unattended_quiet('boot', self.txs)
+            for name in self.names('keep'):
                 self.mode(name, '--accept')
                 self.assert_accepted(name)
 
         def second_boot(self):
-            for name in self.names('rearm-'):
+            for name in self.names('rearm'):
                 self.assert_rolled_back(name)
-            for name in self.names('keep-') + self.names('ext'):
+            for name in self.names('keep') + self.names('ext'):
                 self.assert_accepted(name)
-            journal = self.journal('-b', '-t staged-change')
-            for name in self.names('keep-') + self.names('ext'):
+            journal = self.syslog(this_boot=True)
+            for name in self.names('keep') + self.names('ext'):
                 with self.subTest(no_boot_hook_ran=name):
                     self.assertNotIn(f'{name}-{self.layout.stamp} --boot', journal)
-            self.assert_unattended_quiet(self.tx_units('boot.service', self.names('rearm-')))
+            self.assert_unattended_quiet('boot', self.names('rearm'))
 
 
 @unittest.skipUnless(selected('debian13-system'), 'STAGED_CHANGE_VM does not select it')
@@ -258,6 +271,16 @@ class Debian13System(Shared.Guest):
 @unittest.skipUnless(selected('debian13-user'), 'STAGED_CHANGE_VM does not select it')
 class Debian13User(Shared.Guest):
     ENV = envs.ENVS['debian13-user']
+
+
+@unittest.skipUnless(selected('openwrt-24.10'), 'STAGED_CHANGE_VM does not select it')
+class OpenWrt2410(Shared.Guest):
+    ENV = envs.ENVS['openwrt-24.10']
+
+
+@unittest.skipUnless(selected('openwrt-25.12'), 'STAGED_CHANGE_VM does not select it')
+class OpenWrt2512(Shared.Guest):
+    ENV = envs.ENVS['openwrt-25.12']
 
 
 if __name__ == '__main__':

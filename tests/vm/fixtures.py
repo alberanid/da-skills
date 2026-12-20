@@ -62,15 +62,17 @@ class Layout:
     def __init__(self, env, stamp):
         self.env, self.stamp = env, stamp
         self.user = env.scope == 'user'
-        home = f'/home/{env.login}'
+        self.procd = env.init == 'procd'
+        home = '/root' if env.login == 'root' else f'/home/{env.login}'
         self.stage = f'{home}/.staged-change/stage'
         self.base = f'{home}/.staged-change/transactions' if self.user else (
             '/root/.staged-change/transactions')
         self.app_dir = f'{home}/.config/app' if self.user else '/etc/app'
-        self.unit_dir = f'{home}/.config/systemd/user' if self.user else '/etc/systemd/system'
+        self.unit_dir = (f'{home}/.config/systemd/user' if self.user
+                         else '/etc/init.d' if self.procd else '/etc/systemd/system')
         self.alerts = f'{home}/alerts.log' if self.user else '/root/alerts.log'
         self.owner = env.login if self.user else 'root'
-        self.sudo = '' if self.user else 'sudo '
+        self.sudo = '' if self.user or env.login == 'root' else 'sudo '
         self.systemctl = 'systemctl --user' if self.user else 'systemctl'
 
     def live(self, tx):
@@ -100,7 +102,7 @@ def render(layout, tx):
     variant = t.PythonVariant() if tx.variant == 'py' else t.ShVariant()
     systemctl = layout.systemctl.split()
     cfg = {
-        'host': env.name, 'scope': env.scope, 'owner': layout.owner, 'group': layout.owner,
+        'host': env.host, 'scope': env.scope, 'owner': layout.owner, 'group': layout.owner,
         'backup_base': layout.base, 'require_root': not layout.user,
         'rollback_after': tx.window,
         'stage_out': f'{layout.stage}/{tx.name}/out', 'on_expiry': 'rollback', 'syslog': True,
@@ -114,6 +116,8 @@ def render(layout, tx):
         'enable': [], 'disable': [], 'sysctl': {},
         'after': f'{layout.base}/{tx.after}-{layout.stamp}' if tx.after else None,
     }
+    if layout.procd:
+        cfg['supervisor'] = 'none'  # the background sleep timer
     body = variant.render(cfg)
     if tx.variant == 'py':
         old = "    run('alert', message)"
