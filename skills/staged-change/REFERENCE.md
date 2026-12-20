@@ -303,10 +303,11 @@ It is tested under dash, under BusyBox `sh` with exactly these applets on
 (`tests/openwrt/Dockerfile`), never through a real OpenWrt boot.
 
 With `SUPERVISOR=none` (or `auto` on a host without `/run/systemd/system`), the
-timer is `sh -c 'trap "" HUP; sleep N; exec sh deploy.sh --expire'` in the
-background, with its PID in `timer.id` and its output in `rollback.log`.
-Disarming kills that PID after checking that `/proc/<pid>/cmdline` still names
-the timer. The default `unit_active` and `unit_start` then use `pidof`, which
+timer is a background `sh -c` that ignores SIGHUP, waits on a background
+`sleep N` and then runs `exec sh deploy.sh --expire`, with its PID in
+`timer.id` and its output in `rollback.log`. Disarming kills that PID after
+checking that `/proc/<pid>/cmdline` still names the timer; the timer's TERM
+trap stops the `sleep` with it. The default `unit_active` and `unit_start` then use `pidof`, which
 catches a crashed or restarted daemon by name; override them in the config
 block for the host's service manager (OpenWrt `/etc/init.d/<svc> running`,
 OpenRC `rc-service <svc> status`).

@@ -508,11 +508,12 @@ timer_rec() {
 }
 
 # True while PID $1 is the background shell started as `sh -c ... $2 ... $SCRIPT`
-# (a zombie has an empty cmdline).
+# (a zombie has an empty cmdline). The process may exit while its cmdline is
+# read (disarm() waits on a timer it killed): that is "not running", silently.
 running_as() { # pid tag
     case $1 in '' | *[!0-9]*) return 1 ;; esac
-    [ -r "/proc/$1/cmdline" ] || return 1
-    case $(tr '\000' ' ' <"/proc/$1/cmdline") in
+    _cmd=$({ tr '\000' ' ' <"/proc/$1/cmdline"; } 2>/dev/null) || return 1
+    case $_cmd in
         *"$2 "*"$SCRIPT "*) return 0 ;;
     esac
     return 1
@@ -544,9 +545,11 @@ arm() { # seconds generation; records the timer in timer.id and timer.json
     else
         # SIGHUP stays ignored across exec, so the timer outlives the session
         # (nohup is missing from some BusyBox builds). fd 9 (the flock) is
-        # closed so the timer cannot hold the lock.
+        # closed so the timer cannot hold the lock. The sleep runs in the
+        # background so that disarm()'s TERM, which interrupts wait, also
+        # stops it; a foreground sleep would outlive its shell.
         # shellcheck disable=SC2016 # expanded by the timer's own shell
-        sh -c 'trap "" HUP; sleep "$1"; exec sh "$2" --expire' rollback-timer \
+        sh -c 'trap "" HUP; sleep "$1" & s=$!; trap "kill $s 2>/dev/null; exit 143" TERM; wait "$s"; exec sh "$2" --expire' rollback-timer \
             "$1" "$SCRIPT" </dev/null >>"$ROOT/rollback.log" 2>&1 9<&- &
         _unit=$!
     fi

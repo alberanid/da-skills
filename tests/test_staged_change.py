@@ -1545,6 +1545,44 @@ class Shared:
             self.assertEqual(self.live.read_bytes(), b'new\n')
             self.assertFalse((self.root / 'ROLLED_BACK.json').exists())
 
+        @staticmethod
+        def proc_stat(pid):
+            """(state, ppid) of a live process, None once it is gone or a zombie."""
+            try:
+                fields = Path(f'/proc/{pid}/stat').read_text().rpartition(')')[2].split()
+            except OSError:
+                return None
+            return None if fields[0] in 'ZX' else (fields[0], int(fields[1]))
+
+        def timer_processes(self):
+            """The sleep timer's shell and its children (the sleep) as PIDs."""
+            pid = int((self.root / 'timer.id').read_text().split()[0])
+            deadline = time.monotonic() + 5
+            while True:
+                kids = [int(p.name) for p in Path('/proc').iterdir()
+                        if p.name.isdigit() and (self.proc_stat(p.name) or ('', 0))[1] == pid]
+                if kids or time.monotonic() > deadline:
+                    break
+                time.sleep(0.1)
+            self.assertTrue(kids, f'timer {pid} has no sleep child')
+            return [pid, *kids]
+
+        def test_sleep_timer_disarm_leaves_no_process(self):
+            # A killed timer shell once left its sleep running to rollback_at, and
+            # the wait for it printed "can't open /proc/<pid>/cmdline" on stderr.
+            if not self.variant.SUPPORTS_SLEEP_TIMER:
+                self.skipTest('variant needs systemd')
+            self.cfg.update(supervisor='none', rollback_after=60, units=[], protected_units=[],
+                            on_boot='off')
+            self.ok('--apply')
+            for mode, args in (('--extend', ('60',)), ('--accept', ())):
+                old = self.timer_processes()
+                code, out, err = self.run_mode(mode, *args)
+                self.assertEqual((code, err), (0, ''), f'{mode}: {out}{err}')
+                self.assertTrue(self.wait_for(lambda old=old: not any(map(self.proc_stat, old)), 5),
+                                f'{mode}: still running: {[p for p in old if self.proc_stat(p)]}')
+            self.assertFalse((self.root / 'ROLLED_BACK.json').exists())
+
 
 class PythonTest(Shared.Contract):
     variant = PythonVariant()
