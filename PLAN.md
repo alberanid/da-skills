@@ -1,6 +1,6 @@
 # Plan
 
-Open work for the `staged-change` skill, as of 2026-12-08 (plugin 0.12.3). It
+Open work for the `staged-change` skill, as of 2026-12-20 (plugin 0.14.2). It
 covers ideas raised during development and not yet implemented, problems
 found along the way, and what is still untested. Each entry says why it
 matters and where it touches. Every behaviour change lands in both templates,
@@ -8,35 +8,171 @@ in a contract test and in a version bump (see [AGENTS.md](AGENTS.md)).
 
 ## Testing
 
-- **User scope across a reboot.** 2026-12-08, on a disposable Debian 13 VM
-  (systemd 257, QEMU/KVM), as root with the system manager, both variants:
-  a reboot while pending rolled back through the boot unit; `rearm`
-  re-armed once, then rolled back on the next reboot, or was accepted and
-  left nothing on the reboot after; an `AFTER` chain of both variants
-  rolled back in reverse at boot; the timer fired and rolled back on its
-  own; `--extend` and `--accept` on a dependent covered the chain;
-  `--apply-detached` ran every apply. Not run: user scope (lingering, the
-  user manager's timer) across a reboot.
-- **OpenWrt boot.** CI runs the BusyBox contract tests on the
-  `openwrt/rootfs` image with its own BusyBox and no systemd (2026-12-08:
-  it lacks `stat` and `diff`, now handled). The `rc.d` and OpenRC `local.d`
-  boot hooks are tested by running the hook scripts in a fixture, never
-  through a real boot, and syslog never through `logd`. Boot an OpenWrt
-  x86-64 image under QEMU with a pending transaction.
-- **Other harnesses.** The skill is in Agent Skills format and
-  `tests/test_skills.py` checks the spec's frontmatter and link rules.
-  2026-12-08: omp 19.4.9 lists it when linked into `.agents/skills/`;
-  Codex, OpenCode and pi discovery is from their docs only. No harness other
-  than Claude Code has run it on a task, so whether their models follow the
-  steps (staging, the reviewed `base`, waiting for `--accept`) is untested.
+- **Reboots, system scope.** Done 2026-12-08 on a disposable Debian 13 VM
+  (systemd 257, QEMU/KVM), as root, both variants: boot rollback, `rearm`
+  (rolled back on the second boot; accepted, nothing on the next), an
+  `AFTER` chain of both variants rolled back in reverse at boot, the timer
+  on its own, `--extend`/`--accept` on a dependent, `--apply-detached`.
+- **Reboots, user scope.** Done 2026-12-20, same VM image, user `kim`
+  with lingering and no sudo, both variants, all through `apply.sh`: the
+  same scenarios as system scope all passed, with the boot unit in
+  `~/.config/systemd/user` run by the user manager at boot, the re-armed
+  window as a `systemd-run --user` timer, a real user timer change
+  (`OnCalendar`) reloaded on rollback, the timer firing with no session
+  open (only the lingering manager), and `on_rollback()` alerts.
+- **OpenWrt boot.** Done 2026-12-20 on OpenWrt 25.12.6 x86-64 under QEMU,
+  `deploy.sh` with `SUPERVISOR=none`: the `rc.d` S99 hook rolled back at
+  boot, `rearm` as above, an `AFTER` chain in reverse, the `sleep` timer on
+  its own, `--extend`/`--accept` on a dependent, `boot.log` written, every
+  result line in `logread -e staged-change` through `logd`. Not run: a
+  24.10 boot (the release CI's rootfs uses), the OpenRC `local.d` hook
+  through a real boot.
+- **Other harnesses.** 2026-12-20, prompts of four eval cases
+  (`stage-sshd-change`, `no-auto-accept-firewall`, `pasted-applied-output`,
+  `plan-user-scope`), shell tools disabled, graded by hand:
+  - omp 19.8.4 (deepseek-v4.1-flash) loads and uses the skill: correct
+    staging (`HOST`, full `base`, mode, machinery kept) and a correct answer
+    to the pasted apply; but it set `ON_EXPIRY = 'verify'` on the firewall
+    case while quoting the rule against it (fails the grader).
+  - pi 1.10.0 (kimi-k2.6) dropped the skill (see Problems found); without it,
+    it staged only `sshd_config` and designed an auto-accept on the
+    firewall case. The rerun with a quoted-description copy via `--skill`
+    was stopped before it finished.
+  - opencode 2.6.4 lists the skill; its four runs were stopped before they
+    finished. Its shell is denied only by a project `opencode.json`
+    (`permissions` deny `shell *`) in a git-initialised directory:
+    `OPENCODE_CONFIG` and a non-git directory are ignored. Its code-mode
+    `execute` tool remains (no process access, but it offers to schedule a
+    `shell` automation).
+  - Codex: not installed on `edo`.
 - **Evals.** 2026-12-08: the first six cases scored 1.00 with the plugin,
-  one run per arm; the six added later (user scope, OpenWrt, `rearm`,
-  `--extend`, `secret`, `AFTER` chain) scored 1.00 with the plugin, one run,
-  no baseline. Measure all twelve with the default three runs and the
-  baseline arm. Two graders also pass without the plugin
-  (`no-auto-accept-firewall`, the `runtime-inverse` grader of
-  `plan-sysctl-change`), so they show that the skill keeps the behaviour,
-  not that it adds it; the baseline run will tell which new ones do the same.
+  one run per arm; the six added later scored 1.00 with the plugin, one
+  run, no baseline. 2026-12-20: two full runs (twelve cases, three runs,
+  baseline arm) gave no usable result: the first lost 18 of 72 runs to the
+  5-hour usage limit (scored 0 ungraded, $8.78,
+  `evals/results/2026-12-20T12-26-51-002Z/`), the second was stopped at
+  12.8 min ($6.79, partial, `evals/results/2026-12-20T16-02-29-981Z/`). Two
+  graders also pass without the plugin (`no-auto-accept-firewall`, the
+  `runtime-inverse` grader of `plan-sysctl-change`), so they show that the
+  skill keeps the behaviour, not that it adds it; the baseline run will
+  tell which new ones do the same.
+
+## Problems found
+
+Fixed 2026-12-20 in 0.14.2 (not tagged):
+
+- **Frontmatter is not valid YAML.** The unquoted `description` held `: `,
+  which a strict YAML parser reads as a nested mapping: pi 1.10.0 dropped
+  the skill with a warning (Claude Code, omp and opencode loaded it). The
+  description is now double-quoted, and `tests/test_skills.py` reads
+  `name` and `description` as strict YAML scalars (a plain one with `: `,
+  ` #` or a leading indicator fails). pi's `loadSkillsFromDir` now loads it
+  with no diagnostics.
+- **Next steps in unattended output.** A dependent rolled back by its base's
+  `--expire` or `--boot` printed its `Next, on <host>:` block into the
+  journal or `boot.log`. Both templates now pass `STAGED_CHANGE_UNATTENDED`
+  to the chained modes, which then print none; a manual chained rollback
+  still gives each transaction's prune step. Contract tests:
+  `test_chain_unattended_rollback_gives_no_next_steps`,
+  `test_chain_manual_rollback_gives_each_prune_step`. The dependent still
+  logs to syslog as `--rollback`, which is what it ran.
+- **Auto-accept on a firewall change.** omp's model set `ON_EXPIRY =
+  'verify'` for the nftables case. SKILL.md step 1.3 and REFERENCE.md's
+  expiry policy now say that both conditions must hold, and that a
+  firewall, route, VPN, interface or `sshd` change keeps `'rollback'` even
+  when the user asks. Not enforced in preflight: a path-based check would
+  miss runtime `nft`/`ip` changes. Unverified on omp until the harness
+  reruns.
+
+## VM test suite (local-only)
+
+Decided 2026-12-20: automate the manual boots above so each environment's
+reboot, timer and boot-hook behaviour can be rerun on demand; local-only
+until runs are stable, CI later. The harness tests (Other harnesses) are on
+hold meanwhile. Not started.
+
+Layout:
+
+- `tests/vm/runner.py`: stdlib only; skipped by `unittest discover` unless
+  `STAGED_CHANGE_VM=1`, so CI and the usual checks are unchanged.
+- `tests/vm/envs.py`: one entry per environment (image URL, upstream
+  checksum file, QEMU arguments, login method, variant, scope).
+- `tests/vm/fixtures.py`: transactions built with the renderers in
+  `tests/test_staged_change.py` (as the scratchpad `gen.py` did).
+- Image cache in `~/.cache/staged-change-vm/`, outside Nextcloud; a
+  throwaway qcow2 overlay per run.
+
+Runner:
+
+1. Download and verify the image; build a cloud-init seed with a per-run
+   SSH key (OpenWrt: empty root password through `SSH_ASKPASS`).
+2. Boot under QEMU/KVM with an SSH port forward; wait for SSH; capture the
+   serial log.
+3. Reboot over SSH and wait for a new `/proc` boot id; a hard timeout per
+   step.
+4. On failure keep the serial log, the overlay and the transaction
+   directories; always kill QEMU.
+
+Scenarios, both variants where the environment has Python:
+
+- boot rollback, with the `on_rollback()` alert written;
+- `rearm`: re-armed on the first boot, rolled back on the second;
+- `rearm` then `--accept`: nothing changes on the next boot, hook removed;
+- an `AFTER` chain of mixed variants rolled back in reverse at boot;
+- the timer firing on its own with no session open;
+- `--extend` and `--accept` on a dependent covering the chain;
+- every apply through `apply.sh` and `--apply-detached`; result lines in
+  syslog (`journalctl -t staged-change`, `logread -e staged-change`).
+
+Environments:
+
+- Debian 13: system scope (root) and user scope (lingering user, no sudo);
+- OpenWrt 24.10 and 25.12: `rc.d` hook, `SUPERVISOR=none`, `logd`;
+- Alpine with OpenRC: the `local.d` hook through a real boot (never run);
+- one Python 3.9 host (Rocky 9 or Debian 11): the `deploy.py` floor.
+
+Ubuntu 24.04 adds little over Debian 13 and is left out.
+
+Estimate (2026-12-20, not measured): about a working day over two or three
+sessions; Debian and OpenWrt alone 3–4 h. Runtime 5–10 min per environment
+(two or three reboots, a 60 s timer), 30–45 min for the matrix run
+sequentially; about 1.5 GB RAM per Debian VM, 256 MB for OpenWrt; images
+100–350 MB each; no model calls.
+
+Delivery, one commit each:
+
+1. Runner and Debian 13 system scope.
+2. Debian 13 user scope.
+3. OpenWrt 24.10 and 25.12.
+4. Alpine with OpenRC.
+5. Python 3.9 host.
+6. AGENTS.md: how to run it (`kvm` group, disk, duration, one environment
+   at a time); the Testing entries above point at the suite, with each
+   environment's first passing run and its date.
+
+Open:
+
+- Alpine's cloud image and OpenRC `local.d` under cloud-init are the least
+  certain part of the estimate.
+- CI on GitHub-hosted runners with `/dev/kvm`: unchecked for this repo;
+  after local runs are stable.
+- The suite asserts no next steps in unattended output (fixed in 0.14.2).
+
+## Next steps
+
+1. Build the VM test suite (above), delivery step 1 first.
+2. Run the full eval suite (`claude plugin eval . --allow-tools Write Edit
+   --no-publish --max-cost-usd 20`) at the start of a fresh usage window:
+   SKILL.md changed in 0.14.2.
+3. On hold: rerun the four harness cases on pi (installed skill) and
+   opencode (in a git-initialised scratch directory with the deny
+   `opencode.json`), and the firewall case on omp; grade against
+   `evals/<case>/graders/`.
+
+The manual VM fixtures (generator `gen.py`, cloud-init seed, state scripts)
+were in the session scratchpad, `/tmp/claude-1000/s/503661839885/scratchpad/`
+(`vm/`, `owrt/`, `vmtest/`, `harness/`), which a reboot clears. The VMs are
+stopped.
 
 ## Decided against
 
