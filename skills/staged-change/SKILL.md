@@ -1,6 +1,6 @@
 ---
 name: staged-change
-description: Change a live server, router or guest as a staged transaction: a script (Python or POSIX sh) that saves the originals, arms a timed rollback before the first write, verifies, and undoes everything unless accepted. Use before editing any file, unit, firewall rule or service on a running host, and when the user pastes the output of an apply, accept or rollback.
+description: "Change a live server, router or guest as a staged transaction: a script (Python or POSIX sh) that saves the originals, arms a timed rollback before the first write, verifies, and undoes everything unless accepted. Use before editing any file, unit, firewall rule or service on a running host, and when the user pastes the output of an apply, accept or rollback."
 ---
 
 # staged-change

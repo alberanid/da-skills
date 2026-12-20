@@ -2,6 +2,7 @@
 format Claude Code, Codex, OpenCode, pi and omp read: so a skill directory
 works when linked into any of their skills roots, not only through the
 Claude Code plugin."""
+import json
 import re
 import unittest
 from pathlib import Path
@@ -12,13 +13,44 @@ FIELDS = {'name', 'description', 'license', 'compatibility', 'metadata', 'allowe
 LINK = re.compile(r'\]\(([^)#\s]+)(?:#[^)]*)?\)')
 
 
+# Characters a YAML plain scalar cannot start with.
+INDICATORS = tuple('-?:,[]{}#&*!|>\'"%@`')
+
+
+def scalar(raw):
+    """A one-line YAML scalar's value, as a strict parser (pi's `yaml`) reads
+    it; ValueError where it reads something else. Plain scalars must not hold
+    `: ` (a nested mapping) or ` #` (a comment), which lenient parsers accept."""
+    if raw.startswith('"'):
+        if not raw.endswith('"') or len(raw) < 2:
+            raise ValueError(f'unterminated double-quoted scalar: {raw}')
+        return json.loads(raw)  # the escapes a one-line description needs are JSON's
+    if raw.startswith("'"):
+        if not raw.endswith("'") or len(raw) < 2:
+            raise ValueError(f'unterminated single-quoted scalar: {raw}')
+        return raw[1:-1].replace("''", "'")
+    if raw.startswith(INDICATORS) or ': ' in raw or ' #' in raw or raw.endswith(':'):
+        raise ValueError(f'not a plain YAML scalar, quote it: {raw[:60]}')
+    return raw
+
+
 def frontmatter(text):
-    """The top-level `key: value` pairs between the leading --- lines."""
+    """The top-level `key: value` pairs between the leading --- lines, raw."""
     if not text.startswith('---\n'):
         return None
     block = text[4:text.index('\n---\n', 4)]
     return dict(line.split(': ', 1) for line in block.splitlines()
                 if line and not line.startswith((' ', '\t')))
+
+
+class ScalarTest(unittest.TestCase):
+    def test_strict_yaml_scalars(self):
+        self.assertEqual(scalar('plain text, no colon'), 'plain text, no colon')
+        self.assertEqual(scalar('"a: b \\"c\\""'), 'a: b "c"')
+        self.assertEqual(scalar("'it''s: fine'"), "it's: fine")
+        for bad in ('a transaction: a script', 'text # comment', '- item', '"open', 'key:'):
+            with self.subTest(bad), self.assertRaises(ValueError):
+                scalar(bad)
 
 
 class SkillSpecTest(unittest.TestCase):
@@ -34,6 +66,11 @@ class SkillSpecTest(unittest.TestCase):
                 if meta is None:
                     self.fail('SKILL.md must start with --- frontmatter')
                 self.assertLessEqual(set(meta), FIELDS)
+                for key in ('name', 'description'):
+                    try:
+                        meta[key] = scalar(meta[key])
+                    except ValueError as exc:
+                        self.fail(f'{key}: {exc}')
                 self.assertRegex(meta['name'], r'^[a-z0-9]+(-[a-z0-9]+)*$')
                 self.assertLessEqual(len(meta['name']), 64)
                 self.assertEqual(meta['name'], skill.name, 'name must match the directory')
