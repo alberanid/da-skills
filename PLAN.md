@@ -1,6 +1,6 @@
 # Plan
 
-Open work for the `staged-change` skill, as of 2026-12-20 (plugin 0.14.2). It
+Open work for the `staged-change` skill, as of 2026-12-20 (plugin 0.14.3). It
 covers ideas raised during development and not yet implemented, problems
 found along the way, and what is still untested. Each entry says why it
 matters and where it touches. Every behaviour change lands in both templates,
@@ -49,7 +49,7 @@ in a contract test and in a version bump (see [AGENTS.md](AGENTS.md)).
 
 ## Problems found
 
-Fixed 2026-12-20 in 0.14.2 (not tagged):
+Fixed 2026-12-20 in 0.14.2:
 
 - **Frontmatter is not valid YAML.** The unquoted `description` held `: `,
   which a strict YAML parser reads as a nested mapping: pi 1.10.0 dropped
