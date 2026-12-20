@@ -43,8 +43,11 @@ and units), and `/home/<user>/.staged-change/transactions` in **user scope**
    be read back, and `'off'` only where there is no boot hook (`deploy.sh`
    without systemd uses an OpenWrt `rc.d` or OpenRC `local.d` script;
    preflight says when neither exists). Keep `ON_EXPIRY = 'rollback'` unless
-   the user asks for accept-on-expiry and the change cannot cut remote access
-   (see [REFERENCE.md](REFERENCE.md#expiry-policy)).
+   the user asks for accept-on-expiry **and** the change cannot cut remote
+   access (see [REFERENCE.md](REFERENCE.md#expiry-policy)). A firewall, route,
+   VPN, interface or `sshd` change can always cut it: keep `'rollback'` even
+   when the user asks, say why, and offer a window long enough to read back
+   or `--extend` instead.
    `FILES` holds each file's mode/owner and the `base`: a sha256 prefix of
    the live file you diffed against. That prefix is the **drift** guard.
    Give every file that has a syntax checker a `validate` command with `%s`

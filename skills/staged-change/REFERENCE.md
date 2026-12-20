@@ -129,7 +129,9 @@ any failure rolls back and is reported on the final `FAIL` line.
 
 Use `'verify'` only when the user asks for it and the change cannot cut remote
 access: a self-check on the host does not notice a firewall rule, route or
-`sshd` setting that locks out everyone else, and would accept it. It suits
+`sshd` setting that locks out everyone else, and would accept it. Both
+conditions hold or it stays `'rollback'`: a firewall, route, VPN, interface or
+`sshd` change keeps it even when the user asks, with the reason. It suits
 long soaks of changes the host can judge by itself (a service setting, a cron
 job, a monitoring rule). Preflight refuses it without `probes()`, because the
 file hashes alone prove nothing about behaviour. `--extend` usually covers the
