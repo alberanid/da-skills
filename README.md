@@ -142,7 +142,18 @@ anyway.
 
 ## Development
 
-See [AGENTS.md](AGENTS.md).
+See [AGENTS.md](AGENTS.md). Contract tests run both templates against
+stub `systemctl`/`systemd-run` in CI, BusyBox and an OpenWrt root
+filesystem included. A local VM suite (`tests/vm/`) boots real guests under
+QEMU/KVM and checks reboots, timers and boot hooks on:
+
+| Environment | Init, boot hook | Templates | Scope |
+| --- | --- | --- | --- |
+| Debian 13 | systemd, boot unit | `deploy.py`, `deploy.sh` | system |
+| Debian 13 | systemd user manager (lingering), user unit | `deploy.py`, `deploy.sh` | user |
+| OpenWrt 24.10, 25.12 | procd, `rc.d` init script; `sleep` timer | `deploy.sh` | system |
+| Alpine 3.25 | OpenRC, `local.d` script; `sleep` timer | `deploy.sh` | system |
+| Rocky 9 (Python 3.9, SELinux) | systemd, boot unit | `deploy.py`, `deploy.sh` | system |
 
 ## License
 

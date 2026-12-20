@@ -22,6 +22,32 @@ docker build -t staged-change-openwrt tests/openwrt
 docker run --rm -v "$PWD:/src:ro" staged-change-openwrt
 ```
 
+`tests/vm/` boots real guests under QEMU/KVM and runs the reboot, timer and
+boot-hook scenarios on each: what stubs and containers cannot show, since a
+container shares the host's kernel and boot id. Local-only, not in CI;
+`unittest discover` skips it unless `STAGED_CHANGE_VM` names environments
+from `tests/vm/envs.py` (`1`: all). Run it after changing the timer, boot
+hook, chain or apply code of a template, one environment at a time:
+
+```sh
+STAGED_CHANGE_VM=debian13-system,openwrt-25.12 \
+    python3 -m unittest discover -s tests -p test_vm.py -v
+```
+
+It needs read-write `/dev/kvm` (the `kvm` group), `qemu-system-x86_64`,
+`qemu-img`, `ssh`, `ssh-keygen` and, for cloud images, `cloud-localds` or
+`genisoimage`/`mkisofs`/`xorriso`, and network access to the upstream image
+sites. Images are cached in `~/.cache/staged-change-vm`
+(`$STAGED_CHANGE_VM_CACHE`; 1.4 GB for all six, Rocky's 649 MB the largest)
+and checked against the upstream checksum file on every run. Each guest
+takes 2–3 min (two reboots, a 60 s timer; Rocky's first run 5 min with the
+download), all six about 18 min (estimated: the other five took 13 min
+together); Debian and Rocky guests take 1.5 GB of RAM, Alpine 512 MB,
+OpenWrt 256 MB. A failing run keeps
+`<cache>/runs/<stamp>-<env>/` (serial log, overlay, `guest.tar` with the
+transactions and the guest's logs) and prints its path; a passing run
+removes it unless `STAGED_CHANGE_VM_KEEP=1`. Kept runs are not pruned.
+
 `evals/` holds behaviour evals (`claude plugin eval`): real prompts run
 through Claude with and without the plugin, graded on the transcript and the
 files written. They spend model calls on the runner's credential, so they stay
