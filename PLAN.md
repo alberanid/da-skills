@@ -91,7 +91,7 @@ reboot, timer and boot-hook behaviour can be rerun on demand; local-only
 until runs are stable, CI later. The harness tests (Other harnesses) are on
 hold meanwhile.
 
-Status 2026-12-20: delivery step 1 done. `tests/vm/` holds `runner.py`
+Status 2026-12-20: delivery steps 1 and 2 done. `tests/vm/` holds `runner.py`
 (QEMU/SSH machinery), `envs.py`, `fixtures.py` and `test_vm.py` (the
 scenarios, skipped unless `STAGED_CHANGE_VM` selects an environment).
 `debian13-system` passed in 121 s: thirteen transactions, both variants,
@@ -102,6 +102,10 @@ Observed: at boot each chain member's own boot unit rolled it back
 chained `--rollback`; the order is still dependents first. Deviation from
 the layout below: the scenarios are in `test_vm.py`, so that `unittest
 discover` imports and skips them; `runner.py` is the machinery.
+`debian13-user` (user `kim`, lingering, no sudo; `admin` with sudo only
+inspects) and `debian13-system` passed together in 263 s
+(`STAGED_CHANGE_VM=1`), each with a real timer unit (`OnCalendar`)
+reloaded on rollback; the 60 s timers fire with no SSH session open.
 
 Layout:
 
@@ -172,8 +176,9 @@ Open:
 
 ## Next steps
 
-1. VM test suite, delivery step 2: Debian 13 user scope (a lingering user,
-   `Layout` with user-scope paths, a real user timer change).
+1. VM test suite, delivery step 3: OpenWrt 24.10 and 25.12 (no cloud-init:
+   root over SSH with an empty password through `SSH_ASKPASS`, a raw `.img.gz`
+   image, `deploy.sh` only, `logread` in place of `journalctl`).
 2. Run the full eval suite (`claude plugin eval . --allow-tools Write Edit
    --no-publish --max-cost-usd 20`) at the start of a fresh usage window:
    SKILL.md changed in 0.14.2.

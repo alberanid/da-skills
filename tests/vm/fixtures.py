@@ -1,10 +1,13 @@
 """Staged transactions for the VM suite, filled with the contract tests'
 renderers so that both suites fill the templates the same way.
 
-Each transaction changes one plain file, /etc/app/<name>.conf in system
-scope, from '<name> old' to '<name> new'. It is staged as the skill stages
-it: script, staged file and a filled apply.sh in
-~/.staged-change/stage/<name>, applied with `sudo sh apply.sh`.
+A transaction changes one file from '<name> old' to '<name> new': a plain
+file in <app>/<name>.conf, or with `timer` set a real timer unit
+<name>.timer whose OnCalendar goes from hourly to every 15 minutes, reloaded
+and restarted on apply and on rollback. It is staged as the skill stages it
+(script, staged file and a filled apply.sh in ~/.staged-change/stage/<name>)
+and applied with apply.sh: `sudo sh` in system scope, `sh` as the user in
+user scope.
 """
 import hashlib
 import shlex
@@ -18,8 +21,12 @@ if str(TESTS) not in sys.path:  # run as tests/vm/... from outside `discover -s 
     sys.path.insert(0, str(TESTS))
 import test_staged_change as t  # noqa: E402
 
-ALERTS = '/root/alerts.log'  # on_rollback() appends its message here
-APP_DIR = '/etc/app'
+OLD_CALENDAR, NEW_CALENDAR = 'hourly', '*:0/15'
+
+
+def timer_unit(calendar):
+    return (f'[Unit]\nDescription=staged-change vm test\n\n[Timer]\nOnCalendar={calendar}\n\n'
+            '[Install]\nWantedBy=timers.target\n')
 
 
 @dataclass(frozen=True)
@@ -29,69 +36,91 @@ class Tx:
     on_boot: str = 'rollback'
     after: Optional[str] = None  # the base transaction's name
     window: int = 1800
+    timer: bool = False  # change a timer unit instead of a plain file
 
     @property
     def script(self):
         return 'deploy.py' if self.variant == 'py' else 'deploy.sh'
 
     @property
-    def live(self):
-        return f'{APP_DIR}/{self.name}.conf'
+    def src(self):
+        return f'{self.name}.timer' if self.timer else f'{self.name}.conf'
 
     @property
     def old(self):
-        return f'{self.name} old\n'
+        return timer_unit(OLD_CALENDAR) if self.timer else f'{self.name} old\n'
 
     @property
     def new(self):
-        return f'{self.name} new\n'
+        return timer_unit(NEW_CALENDAR) if self.timer else f'{self.name} new\n'
 
 
 class Layout:
-    """Where one environment's transactions live on the guest."""
+    """Where one environment's transactions live on the guest, and how its
+    login user runs them."""
 
     def __init__(self, env, stamp):
         self.env, self.stamp = env, stamp
+        self.user = env.scope == 'user'
         home = f'/home/{env.login}'
         self.stage = f'{home}/.staged-change/stage'
-        self.base = '/root/.staged-change/transactions'
+        self.base = f'{home}/.staged-change/transactions' if self.user else (
+            '/root/.staged-change/transactions')
+        self.app_dir = f'{home}/.config/app' if self.user else '/etc/app'
+        self.unit_dir = f'{home}/.config/systemd/user' if self.user else '/etc/systemd/system'
+        self.alerts = f'{home}/alerts.log' if self.user else '/root/alerts.log'
+        self.owner = env.login if self.user else 'root'
+        self.sudo = '' if self.user else 'sudo '
+        self.systemctl = 'systemctl --user' if self.user else 'systemctl'
+
+    def live(self, tx):
+        return f'{self.unit_dir}/{tx.src}' if tx.timer else f'{self.app_dir}/{tx.src}'
 
     def tx_dir(self, tx):
         return f'{self.base}/{tx.name}-{self.stamp}'
 
     def command(self, tx, mode, *args):
-        """The shell command that runs `mode` of tx's applied script as root."""
+        """The shell command that runs `mode` of tx's applied script."""
         interpreter = 'python3' if tx.variant == 'py' else 'sh'
-        return ' '.join(['sudo', interpreter, shlex.quote(f'{self.tx_dir(tx)}/{tx.script}'),
-                         mode, *args])
+        script = shlex.quote(f'{self.tx_dir(tx)}/{tx.script}')
+        return ' '.join([f'{self.sudo}{interpreter}', script, mode, *args])
 
     def apply_command(self, tx):
-        return f'sudo sh {shlex.quote(f"{self.stage}/{tx.name}/apply.sh")}'
+        return f'{self.sudo}sh {shlex.quote(f"{self.stage}/{tx.name}/apply.sh")}'
+
+    def journal_units(self, units):
+        """journalctl arguments that select these units' output."""
+        flag = '--user-unit' if self.user else '-u'
+        return [f'{flag} {u}' for u in units]
 
 
 def render(layout, tx):
     """The filled script for tx."""
     env = layout.env
     variant = t.PythonVariant() if tx.variant == 'py' else t.ShVariant()
+    systemctl = layout.systemctl.split()
     cfg = {
-        'host': env.name, 'scope': env.scope, 'owner': 'root', 'group': 'root',
-        'backup_base': layout.base, 'require_root': True, 'rollback_after': tx.window,
+        'host': env.name, 'scope': env.scope, 'owner': layout.owner, 'group': layout.owner,
+        'backup_base': layout.base, 'require_root': not layout.user,
+        'rollback_after': tx.window,
         'stage_out': f'{layout.stage}/{tx.name}/out', 'on_expiry': 'rollback', 'syslog': True,
         'secret_files': [], 'on_boot': tx.on_boot,
         'boot_unit_dir': None if tx.variant == 'py' else '', 'init_dir': '/etc',
-        'files': [(tx.live, f'{tx.name}.conf', 0o644,
+        'files': [(layout.live(tx), tx.src, 0o644,
                    hashlib.sha256(tx.old.encode()).hexdigest()[:16])],
-        'reload': [], 'units': [], 'protected_paths': [], 'protected_units': [],
+        'reload': ([[*systemctl, 'daemon-reload'], [*systemctl, 'restart', tx.src]]
+                   if tx.timer else []),
+        'units': [tx.src] if tx.timer else [], 'protected_paths': [], 'protected_units': [],
         'enable': [], 'disable': [], 'sysctl': {},
         'after': f'{layout.base}/{tx.after}-{layout.stamp}' if tx.after else None,
     }
     body = variant.render(cfg)
     if tx.variant == 'py':
         old = "    run('alert', message)"
-        new = f"    with open({ALERTS!r}, 'a') as f:\n        f.write(message + '\\n')"
+        new = f"    with open({layout.alerts!r}, 'a') as f:\n        f.write(message + '\\n')"
     else:
         old = 'on_rollback() { alert "$1"; }'
-        new = f'on_rollback() {{ printf "%s\\n" "$1" >>{ALERTS}; }}'
+        new = f'on_rollback() {{ printf "%s\\n" "$1" >>{layout.alerts}; }}'
     if body.count(old) != 1:
         raise AssertionError(f'renderer changed: no single {old!r} to replace')
     text = (t.TEMPLATES / tx.script).read_text()
@@ -108,7 +137,7 @@ def apply_sh(layout, tx):
             ("B='/root/.staged-change/transactions'", f"B='{layout.base}'"),
             ('T="$B/<name>-<stamp>"', f'T="$B/{tx.name}-{layout.stamp}"'),
             ("SCRIPT='deploy.py'", f"SCRIPT='{tx.script}'"),
-            ("'<staged file>'", shlex.quote(f'{tx.name}.conf'))]:
+            ("'<staged file>'", shlex.quote(tx.src))]:
         if text.count(old) != 1:
             raise AssertionError(f'apply.sh changed: no single {old!r}')
         text = text.replace(old, new)
@@ -121,13 +150,24 @@ def apply_sh(layout, tx):
 
 def build(layout, txs, out):
     """Write each transaction's staging directory under `out`, and setup.sh,
-    which writes every live file's original content (run as root)."""
-    setup = ['set -eu', f'mkdir -p {APP_DIR}']
+    which writes every live file's original content and starts the timers
+    (run as the scope's user: root, or the login user)."""
+    q = shlex.quote
+    setup = ['set -eu', f'mkdir -p {q(layout.app_dir)} {q(layout.unit_dir)}']
+    timers = []
     for tx in txs:
         d = Path(out) / tx.name
         d.mkdir(parents=True)
         (d / tx.script).write_text(render(layout, tx))
-        (d / f'{tx.name}.conf').write_text(tx.new)
+        (d / tx.src).write_text(tx.new)
         (d / 'apply.sh').write_text(apply_sh(layout, tx))
-        setup.append(f'printf %s {shlex.quote(tx.old)} >{shlex.quote(tx.live)}')
+        setup.append(f'printf %s {q(tx.old)} >{q(layout.live(tx))}')
+        if tx.timer:
+            service = f'{layout.unit_dir}/{tx.name}.service'
+            setup.append(f"printf '[Service]\\nType=oneshot\\nExecStart=/bin/true\\n' "
+                         f'>{q(service)}')
+            timers.append(tx.src)
+    if timers:
+        setup += [f'{layout.systemctl} daemon-reload',
+                  f'{layout.systemctl} start {" ".join(timers)}']
     (Path(out) / 'setup.sh').write_text('\n'.join(setup) + '\n')

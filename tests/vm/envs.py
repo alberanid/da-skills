@@ -9,7 +9,7 @@ class Env:
     sums_url: str  # the upstream checksum file that lists the image
     sums_algo: str  # hashlib name of the checksum file's digest
     memory_mb: int
-    login: str  # the SSH user cloud-init creates; sudo without a password
+    login: str  # the user that runs the transactions; sudo in system scope
     scope: str  # 'system' or 'user'
     variants: tuple[str, ...]  # 'py' (deploy.py), 'sh' (deploy.sh)
     qemu_args: tuple[str, ...] = ()
@@ -26,4 +26,8 @@ ENVS = {e.name: e for e in [
         image_url=DEBIAN13 + 'debian-13-genericcloud-amd64.qcow2',
         sums_url=DEBIAN13 + 'SHA512SUMS', sums_algo='sha512',
         memory_mb=1536, login='admin', scope='system', variants=('py', 'sh')),
+    Env(name='debian13-user',
+        image_url=DEBIAN13 + 'debian-13-genericcloud-amd64.qcow2',
+        sums_url=DEBIAN13 + 'SHA512SUMS', sums_algo='sha512',
+        memory_mb=1536, login='kim', scope='user', variants=('py', 'sh')),
 ]}

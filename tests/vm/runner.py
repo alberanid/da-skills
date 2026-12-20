@@ -22,6 +22,7 @@ SSH_OPTS = ['-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=no',
             '-o', 'UserKnownHostsFile=/dev/null', '-o', 'LogLevel=ERROR',
             '-o', 'ConnectTimeout=5', '-o', 'ServerAliveInterval=5',
             '-o', 'ServerAliveCountMax=3']
+ADMIN = 'admin'  # the sudo user that inspects the guest
 BOOT_TIMEOUT = 300  # seconds from QEMU start or reboot to a working SSH login
 
 
@@ -119,21 +120,24 @@ class Machine:
             qemu_log.close()
         self.wait_boot(None)
         # cloud-init's user setup must be complete before the tests start.
-        self.ssh('cloud-init status --wait >/dev/null; sudo systemctl is-system-running --wait',
-                 check=False, timeout=BOOT_TIMEOUT)
+        self.ssh('cloud-init status --wait >/dev/null', check=False, timeout=BOOT_TIMEOUT,
+                 admin=True)
 
     def seed(self):
         key = (self.key.with_suffix('.pub')).read_text().strip()
-        user_data = '\n'.join([
-            '#cloud-config',
-            f'hostname: {self.env.name}',
-            'users:',
-            f'  - name: {self.env.login}',
-            '    shell: /bin/bash',
-            '    sudo: ALL=(ALL) NOPASSWD:ALL',
-            '    lock_passwd: true',
-            f'    ssh_authorized_keys: ["{key}"]',
-            ''])
+        # The login user runs the transactions; in user scope it has lingering
+        # and no sudo, and ADMIN (sudo) inspects the guest.
+        users = [(self.env.login, self.env.scope == 'system')]
+        if self.env.login != ADMIN:
+            users.append((ADMIN, True))
+        user_data = ['#cloud-config', f'hostname: {self.env.name}', 'users:']
+        for name, sudo in users:
+            user_data += [f'  - name: {name}', '    shell: /bin/bash', '    lock_passwd: true',
+                          f'    ssh_authorized_keys: ["{key}"]']
+            user_data += ['    sudo: ALL=(ALL) NOPASSWD:ALL'] if sudo else []
+        if self.env.scope == 'user':
+            user_data += ['runcmd:', f'  - [loginctl, enable-linger, {self.env.login}]']
+        user_data = '\n'.join(user_data) + '\n'
         meta_data = f'instance-id: {self.env.name}\nlocal-hostname: {self.env.name}\n'
         (self.run_dir / 'user-data').write_text(user_data)
         (self.run_dir / 'meta-data').write_text(meta_data)
@@ -147,14 +151,16 @@ class Machine:
                       'user-data', 'meta-data'])
         run(cmd, cwd=self.run_dir)
 
-    def ssh_args(self):
+    def ssh_args(self, user=None):
         return ['ssh', '-i', str(self.key), '-p', str(self.port), *SSH_OPTS,
-                f'{self.env.login}@127.0.0.1']
+                f'{user or self.env.login}@127.0.0.1']
 
-    def ssh(self, command, check=True, timeout=120, stdin=None):
-        """Run a shell command on the guest; a CompletedProcess with text."""
+    def ssh(self, command, check=True, timeout=120, admin=False):
+        """Run a shell command on the guest as the login user, or as ADMIN;
+        a CompletedProcess with text."""
         try:
-            result = subprocess.run([*self.ssh_args(), command], check=False, input=stdin,
+            result = subprocess.run([*self.ssh_args(ADMIN if admin else None), command],
+                                    check=False,
                                     capture_output=True, text=True, timeout=timeout)
         except subprocess.TimeoutExpired as exc:
             raise VMError(f'ssh timed out after {timeout}s: {command}') from exc
@@ -187,7 +193,7 @@ class Machine:
             current = self.boot_id()
             if current and current != old:
                 self.ssh('sudo systemctl is-system-running --wait', check=False,
-                         timeout=BOOT_TIMEOUT)
+                         timeout=BOOT_TIMEOUT, admin=True)
                 return current
             time.sleep(2)
         raise VMError(f'no SSH on a new boot within {BOOT_TIMEOUT}s: see {self.serial}')
@@ -196,7 +202,7 @@ class Machine:
         old = self.boot_id()
         if not old:
             raise VMError('guest unreachable before reboot')
-        self.ssh('sudo systemctl reboot', check=False, timeout=30)
+        self.ssh('sudo systemctl reboot', check=False, timeout=30, admin=True)
         return self.wait_boot(old)
 
     def collect(self, paths):
@@ -205,7 +211,7 @@ class Machine:
             return
         quoted = ' '.join(paths)
         result = subprocess.run(
-            [*self.ssh_args(), f'sudo tar -cf - --ignore-failed-read {quoted} 2>/dev/null'],
+            [*self.ssh_args(ADMIN), f'sudo tar -cf - --ignore-failed-read {quoted} 2>/dev/null'],
             check=False, capture_output=True, timeout=120)
         (self.run_dir / 'guest.tar').write_bytes(result.stdout)
 

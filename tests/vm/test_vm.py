@@ -32,8 +32,9 @@ def selected(name):
 def transactions():
     """Every scenario's transactions, in apply order (a base before its dependents)."""
     return [
-        # rolled back by the boot hook, with the on_rollback() alert
-        Tx('rb-py', 'py'), Tx('rb-sh', 'sh'),
+        # a timer unit change, rolled back and reloaded by the boot hook, with
+        # the on_rollback() alert
+        Tx('rb-py', 'py', timer=True), Tx('rb-sh', 'sh', timer=True),
         # re-armed on the first boot, rolled back on the second
         Tx('rearm-py', 'py', on_boot='rearm'), Tx('rearm-sh', 'sh', on_boot='rearm'),
         # re-armed on the first boot, then accepted: the second boot changes nothing
@@ -76,8 +77,9 @@ class Shared:
         def tearDownClass(cls):
             try:
                 if not cls.passed:
-                    cls.machine.collect([cls.layout.base, cls.layout.stage, fixtures.ALERTS,
-                                         '/etc/systemd/system', '/var/log/journal'])
+                    layout = cls.layout
+                    cls.machine.collect([layout.base, layout.stage, layout.alerts,
+                                         layout.unit_dir, '/var/log/journal'])
                     print(f'\n{cls.ENV.name}: kept {cls.machine.run_dir}')
             finally:
                 cls.machine.stop()
@@ -95,7 +97,15 @@ class Shared:
             return json.loads(line[-1][len('PASS status: '):])
 
         def live(self, name):
-            return self.sh(f'sudo cat {self.txs[name].live}').stdout
+            return self.sh(f'sudo cat {self.layout.live(self.txs[name])}', admin=True).stdout
+
+        def calendar(self, name):
+            """The loaded OnCalendar of a timer transaction's unit."""
+            unit = self.txs[name].src
+            return self.sh(f'{self.layout.systemctl} show {unit} -p TimersCalendar --value').stdout
+
+        def alerts(self):
+            return self.sh(f'sudo cat {self.layout.alerts}', check=False, admin=True).stdout
 
         def mode(self, name, mode, *args):
             result = self.sh(self.layout.command(self.txs[name], mode, *args), check=False)
@@ -103,7 +113,8 @@ class Shared:
             return result.stdout
 
         def journal(self, *args):
-            return self.sh('sudo journalctl --no-pager -o cat ' + ' '.join(args)).stdout
+            return self.sh('sudo journalctl --no-pager -o cat ' + ' '.join(args),
+                           admin=True).stdout
 
         def assert_rolled_back(self, name):
             with self.subTest(rolled_back=name):
@@ -112,6 +123,8 @@ class Shared:
                 self.assertFalse(state['timer_active'])
                 self.assertFalse(state['boot_hook'])
                 self.assertEqual(self.live(name), self.txs[name].old)
+                if self.txs[name].timer:
+                    self.assertNotIn('00/15', self.calendar(name))
 
         def assert_pending(self, name, armed=True):
             with self.subTest(pending=name):
@@ -121,6 +134,8 @@ class Shared:
                 self.assertEqual(state['timer_active'], armed)
                 self.assertTrue(state['boot_hook'])
                 self.assertEqual(self.live(name), self.txs[name].new)
+                if self.txs[name].timer:
+                    self.assertIn('00/15', self.calendar(name))
 
         def assert_accepted(self, name):
             with self.subTest(accepted=name):
@@ -133,7 +148,7 @@ class Shared:
 
         def assert_unattended_quiet(self, units):
             """No next-step block in the output of the timer and boot units."""
-            out = self.journal(*[f'-u {u}' for u in units])
+            out = self.journal(*self.layout.journal_units(units))
             self.assertNotIn('Next, on', out)
 
         def tx_units(self, suffix, names):
@@ -148,7 +163,7 @@ class Shared:
             with tempfile.TemporaryDirectory() as out:
                 fixtures.build(self.layout, self.txs.values(), out)
                 self.machine.put(out, self.layout.stage)
-            self.sh(f'sudo sh {self.layout.stage}/setup.sh')
+            self.sh(f'{self.layout.sudo}sh {self.layout.stage}/setup.sh')
 
             applied = {}
             for name, tx in self.txs.items():
@@ -186,12 +201,16 @@ class Shared:
 
         def timer_expires(self, applied):
             timers = self.names('timer-')
-            deadline = max(applied[n] for n in timers) + TIMER_WINDOW + 90
+            # No SSH session while the timers are due: in user scope only the
+            # lingering user manager is left to run them.
+            due = max(applied[n] for n in timers) + TIMER_WINDOW + 10
+            time.sleep(max(0, due - time.monotonic()))
+            deadline = due + 80
             while time.monotonic() < deadline:
                 if all('ROLLED_BACK.json' in self.status(n)['markers'] for n in timers):
                     break
                 time.sleep(5)
-            alerts = self.sh(f'sudo cat {fixtures.ALERTS}', check=False).stdout
+            alerts = self.alerts()
             for name in timers:
                 self.assert_rolled_back(name)
                 with self.subTest(alert=name):
@@ -202,7 +221,7 @@ class Shared:
             rolled_back = self.names('rb-') + self.names('chain')
             for name in rolled_back:
                 self.assert_rolled_back(name)
-            alerts = self.sh(f'sudo cat {fixtures.ALERTS}').stdout
+            alerts = self.alerts()
             for name in self.names('rb-') + ['chain1-py']:
                 with self.subTest(alert=name):
                     self.assertIn(f'{name}-{self.layout.stamp} --boot: PASS rolled back', alerts)
@@ -234,6 +253,11 @@ class Shared:
 @unittest.skipUnless(selected('debian13-system'), 'STAGED_CHANGE_VM does not select it')
 class Debian13System(Shared.Guest):
     ENV = envs.ENVS['debian13-system']
+
+
+@unittest.skipUnless(selected('debian13-user'), 'STAGED_CHANGE_VM does not select it')
+class Debian13User(Shared.Guest):
+    ENV = envs.ENVS['debian13-user']
 
 
 if __name__ == '__main__':
