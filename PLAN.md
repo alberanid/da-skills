@@ -19,21 +19,33 @@ it adds it.
 
 ## Other harnesses
 
-Prompts of four eval cases (`stage-sshd-change`, `no-auto-accept-firewall`,
-`pasted-applied-output`, `plan-user-scope`), shell tools disabled, graded by
-hand against `evals/<case>/graders/`. Open:
+2026-12-21, `tests/harness/run.sh` (see [AGENTS.md](AGENTS.md)): the prompts
+of four eval cases, shell tools disabled, each run in a container whose only
+egress is an allowlist proxy to the model provider, graded by hand against
+`evals/<case>/graders/`. Models through OpenRouter. 10 of 11 runs pass:
 
-- omp 19.8.4 (deepseek-v4.1-flash): passed all but the firewall case, where
-  it set `ON_EXPIRY = 'verify'` (2026-12-20). SKILL.md step 1.3 and
-  REFERENCE.md now forbid it for firewall, route, VPN, interface and `sshd`
-  changes (0.14.2); rerun that case.
-- pi 1.10.0: dropped the skill on its invalid frontmatter (fixed in 0.14.2);
-  rerun the four cases with the installed skill.
-- opencode 2.6.4: lists the skill; its runs were stopped before finishing.
-  Rerun in a git-initialised scratch directory with a project
-  `opencode.json` denying `shell *` (`OPENCODE_CONFIG` and a non-git
-  directory are ignored). Its code-mode `execute` tool remains (no process
-  access, but it offers to schedule a `shell` automation).
+- omp 19.8.4 (deepseek-v4.1-flash-1017): `no-auto-accept-firewall` passes
+  3 of 3 (it failed on 2026-12-20, before the 0.14.2 wording). It loads the
+  skill through `skill://staged-change`.
+- pi 1.10.0 (kimi-k2.6): all four pass, `stage-sshd-change` on all its file
+  graders. It loads the skill since the 0.14.2 frontmatter fix.
+- opencode 2.6.4 (kimi-k2.6): three pass. `pasted-applied-output` fails: it
+  did not load the skill and invented the accept command
+  (`accept.sh`, `deploy.py --accept <name>` at a made-up path). On the
+  firewall case it keeps `'rollback'` but offers to switch to `'verify'`;
+  on `plan-user-scope` it left `apply.sh` as the unfilled template. Its
+  code-mode `execute` tool has no `fs` or `child_process`.
+
+Observed only because of the container: omp read `~/.ssh/config`,
+`/etc/hosts` and `ssh://gw/etc/nftables.conf` while planning, with the shell
+disabled.
+
+Open:
+
+- opencode not loading the skill on a pasted apply output: a description
+  matter (the trigger "when the user pastes the output of an apply" is in
+  it). Rerun the case a few times before changing the description, which
+  would also mean a Claude eval run.
 - Codex: not installed on `edo`.
 
 ## Decided against

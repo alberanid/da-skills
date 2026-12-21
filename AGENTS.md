@@ -63,6 +63,20 @@ claude plugin eval . --case stage-sshd-change --runs 1 --ablation none --allow-t
 assert on template text (`def apply_detached():`, the `FILES` keys): update
 them with the template.
 
+`tests/harness/` runs an eval case's prompt through another harness (omp,
+pi, opencode: the workstation's binaries, mounted read-only) in a Docker
+container on an internal network, whose only egress is `proxy.js`, a CONNECT
+proxy allowing the model provider; shell tools are disabled as in the evals.
+It uses `OPENROUTER_API_KEY`, else pi's stored OpenRouter login, and writes
+`tests/harness/results/<stamp>-<harness>-<case>/` (git-ignored); grade by
+hand against the case's graders, with `summary.py` for the transcript:
+
+```sh
+docker build -t staged-change-harness tests/harness
+sh tests/harness/run.sh pi stage-sshd-change
+python3 tests/harness/summary.py tests/harness/results/<run>
+```
+
 Skills follow the [Agent Skills](https://agentskills.io/specification)
 format so that Codex, OpenCode, pi and omp load them from `~/.agents/skills/`
 too: frontmatter limited to the spec's fields, `name` equal to the directory,
