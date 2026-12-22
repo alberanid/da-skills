@@ -65,6 +65,10 @@ All 2026-12-22, implemented in 0.15.0:
   no clause, so there was none to loosen.
 - **`Write` is granted to `stage-sshd-change` only** (commands in
   [AGENTS.md](AGENTS.md)): with it the plan goes to files that no judge reads.
+- **Sonnet is the judge** (`--judge-model sonnet`), not the default Haiku: on
+  five stored answers with a clear verdict it was right in 15 of 15 votes, Haiku
+  in 6 of 15, wrong in both directions
+  ([evals/README.md](evals/README.md#reading-the-results)).
 
 ## State
 
@@ -74,20 +78,11 @@ All 2026-12-22, implemented in 0.15.0:
   container, ruff, shellcheck, plugin validation and all six VM environments
   pass.
 - No host was touched.
-- Evals, 2026-12-22, Sonnet at medium effort, 5.63 USD, plus 35 unmetered
-  Haiku calls for the judge's reasons. The table is in
-  [evals/README.md](evals/README.md); results in `evals/results/2026-12-22T12-2*`
-  (git-ignored).
-
-| Case | Change | Final runs |
-| --- | --- | --- |
-| `pasted-applied-output` | time in the prompt | 3 of 3 |
-| `pasted-failed-apply` | time in the prompt | 4 of 5: judge noise as far as can be told; 1 of 1 in the suite |
-| `plan-user-scope` | live state in the prompt | 3 of 3 |
-| `plan-sysctl-change` | live state in the prompt, grader | 3 of 3 |
-
-- The whole suite, one run a case: `plan-openwrt` and `plan-rearm-reboot` failed
-  too, and passed when run once more. Their prompts give no live state either.
+- Evals, 2026-12-22, Sonnet at medium effort and as the judge: all twelve cases
+  1.00, 20 runs (5 for `pasted-failed-apply`, 3 each for `plan-openwrt` and
+  `plan-rearm-reboot`, one for the others). 3.86 USD, after 5.63 with the Haiku
+  judge. The tables are in [evals/README.md](evals/README.md); results in
+  `evals/results/2026-12-22T12-*` (git-ignored).
 
 ## Unchanged behaviour
 
@@ -97,16 +92,6 @@ All 2026-12-22, implemented in 0.15.0:
 - Chains accept and extend base first, and roll back newest first.
 - Modes, markers and result lines stay the same in both variants; `deploy.py`
   runs on Python 3.9, `deploy.sh` on the listed BusyBox applets only.
-
-## Open questions
-
-- **Judge noise**: the default judge (Haiku) votes without reasons, and failed
-  sound answers 3 to 0. Recommended: grade one suite run with
-  `--judge-model sonnet` and compare, before changing more graders. About 2 USD
-  or somewhat more, not measured.
-- **`plan-openwrt` and `plan-rearm-reboot`**: 1 of 2 each without the grant.
-  Recommended: 3 runs each with that judge, then live state in the prompts if
-  they still fail.
 
 ## Evals
 

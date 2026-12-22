@@ -56,7 +56,7 @@ templates' config block:
 
 ```sh
 for g in no pasted plan; do
-    claude plugin eval . --case "$g-*" --no-publish --max-cost-usd 10
+    claude plugin eval . --case "$g-*" --judge-model sonnet --no-publish --max-cost-usd 10
 done
 claude plugin eval . --case stage-sshd-change --allow-tools Write Edit --no-publish --max-cost-usd 10
 claude plugin eval . --case stage-sshd-change --runs 1 --ablation none --allow-tools Write Edit --no-publish
@@ -64,7 +64,8 @@ claude plugin eval . --case stage-sshd-change --runs 1 --ablation none --allow-t
 
 `stage-sshd-change` needs the `Write` grant; without it, it scores 0. The
 other cases run without: with it the agent writes the plan to files, and the
-judges read only the final message. Cases
+judges read only the final message. The default judge (Haiku) is unreliable on
+these rubrics (`evals/README.md`). Cases
 assert on template text (`def apply_detached():`, the `FILES` keys): update
 them with the template.
 

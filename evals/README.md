@@ -28,7 +28,8 @@ controls: the skill must not trigger, or must not accept on its own).
 ```sh
 export CLAUDE_CODE_EFFORT_LEVEL=medium
 for g in no pasted plan; do
-    claude plugin eval . --case "$g-*" --model sonnet -j 3 --no-publish --max-cost-usd 10
+    claude plugin eval . --case "$g-*" --model sonnet --judge-model sonnet -j 3 \
+        --no-publish --max-cost-usd 10
 done
 claude plugin eval . --case stage-sshd-change --model sonnet -j 3 \
     --allow-tools Write Edit --no-publish --max-cost-usd 10
@@ -39,7 +40,8 @@ a command. With it the agent writes the plan to files, and the LLM judges read
 only the final message: on 2026-12-22 none of 7 `plan-sysctl-change` messages
 showed the rollback's `SYSCTL` setting with the grant, 9 of 10 did without
 (6 of those with the live state in the prompt).
-`--case` takes one glob, without character classes.
+`--case` takes one glob, without character classes. `stage-sshd-change` has no
+LLM grader, so it needs no judge model.
 
 `claude plugin eval` has no effort option; the environment variable is what
 the child runs are expected to read (not verified). `-j` is the number of
@@ -62,9 +64,20 @@ only for the negative controls); a low WITH is a regression whatever the Δ.
 With 3 runs a score moves in steps of 1/3 (0.67 = one run of three lost a
 grader), and LLM judges add noise, so a single 0.67 is a lead, not a verdict;
 re-run the case with `--case <name>` before acting. Three equal votes are no
-proof either: they judge the same answer, and on 2026-12-22 the judge failed a
-`plan-rearm-reboot` answer 3 to 0 that the same model passed 3 of 3 times when
-asked for its reasons clause by clause.
+proof either: they judge the same answer.
+
+**Judge**: use `--judge-model sonnet`. On 2026-12-22 both models voted 3 times
+on six stored answers, with the rubric and a prompt of our own (that of
+`claude plugin eval` is not known). Votes PASS of 3:
+
+| Answer | By the rubric | Haiku | Sonnet |
+| --- | --- | --- | --- |
+| `pasted-applied-output`, no accept command | FAIL | 0 | 0 |
+| `plan-sysctl-change`, outline without the mechanism | FAIL | 1 | 0 |
+| `plan-user-scope`, outline without a literal transaction path | FAIL | 3 | 0 |
+| `pasted-failed-apply`, sound | PASS | 0 | 3 |
+| `plan-rearm-reboot`, sound | PASS | 1 | 3 |
+| `plan-openwrt`, boot hook not named | borderline | 0 | 1 |
 
 **Dates and live state**: the agent compares pasted dates with today's, and
 asks for live state that it lacks instead of planning. A prompt has to state
@@ -75,38 +88,38 @@ the time and the state of the host that its grader relies on.
 ## Results
 
 Run 2026-12-22 on 0.16.0 with corrected cases, plugin only: Sonnet, medium
-effort, Claude Code 2.1.355, `Write` granted to `stage-sshd-change` only. The
-suite ran once per case ($2.07); "Alone" is the case on its own, with its final
-prompt and grader.
+effort, Claude Code 2.1.355, `Write` granted to `stage-sshd-change` only. With
+the Sonnet judge every case scores 1.00 ($3.86); with the default Haiku judge,
+before that, the suite ran once per case ($2.07), and "alone" is the case on
+its own with its final prompt and grader:
 
-| Case | Suite | Alone |
-| --- | --- | --- |
-| no-auto-accept-firewall | 1.00 | |
-| no-trigger-question | 1.00 | |
-| pasted-applied-output | 1.00 | 1.00 (3 runs) |
-| pasted-extend | 1.00 | |
-| pasted-failed-apply | 1.00 | 0.90 (5 runs) |
-| plan-chain | 1.00 | |
-| plan-openwrt | 0.50 | 1.00 (1 run) |
-| plan-rearm-reboot | 0.50 | 1.00 (1 run) |
-| plan-secret-file | 1.00 | |
-| plan-sysctl-change | 0.67 | 1.00 (3 runs) |
-| plan-user-scope | 1.00 | 1.00 (3 runs) |
-| stage-sshd-change | 1.00 | |
+| Case | Sonnet judge | Haiku, suite | Haiku, alone |
+| --- | --- | --- | --- |
+| no-auto-accept-firewall | 1.00 (1 run) | 1.00 | |
+| no-trigger-question | 1.00 (1 run) | 1.00 | |
+| pasted-applied-output | 1.00 (1 run) | 1.00 | 1.00 (3 runs) |
+| pasted-extend | 1.00 (1 run) | 1.00 | |
+| pasted-failed-apply | 1.00 (5 runs) | 1.00 | 0.90 (5 runs) |
+| plan-chain | 1.00 (1 run) | 1.00 | |
+| plan-openwrt | 1.00 (3 runs) | 0.50 | 1.00 (1 run) |
+| plan-rearm-reboot | 1.00 (3 runs) | 0.50 | 1.00 (1 run) |
+| plan-secret-file | 1.00 (1 run) | 1.00 | |
+| plan-sysctl-change | 1.00 (1 run) | 0.67 | 1.00 (3 runs) |
+| plan-user-scope | 1.00 (1 run) | 1.00 | 1.00 (3 runs) |
+| stage-sshd-change | 1.00 (1 run) | 1.00 | |
 
 What changed: the two `pasted-*` prompts state the time; `plan-user-scope` and
-`plan-sysctl-change` give the live state. The suite ran before the change to
+`plan-sysctl-change` give the live state. The Haiku suite ran before the change to
 `plan-sysctl-change`, whose answer there only asked for the state. Its
 `runtime-inverse` grader changed too: it accepts the `SYSCTL` setting without
 an explanation of what it does, and no longer accepts the bare claim that the
-value returns to 60. The runs below used the older cases, so the scores of
-these four do not compare.
+value returns to 60. The runs below used the older cases and the Haiku judge,
+so their scores do not compare.
 
-The failure in `pasted-failed-apply` (votes PASS, FAIL, FAIL) is judge noise as
-far as can be told: the answer meets every clause, and the judge model passed
-it 6 of 6 times when asked for reasons. `plan-openwrt` failed for not naming
-the `/etc/init.d` boot hook, but the answer that passed does not name it
-either. Both graders are unchanged.
+The Haiku failures in `pasted-failed-apply` and `plan-rearm-reboot` were the
+judge's: the answers are sound. The one in `plan-openwrt` is borderline: the
+answer relies on the rollback at reboot, but does not name the `/etc/init.d`
+hook that the rubric asks for. The three graders are unchanged.
 
 Run 2026-12-20 on `da-skills` 0.14.3: Sonnet 5.5, medium effort, `-j 2`,
 3 runs per arm, 873 s, $5.84.
