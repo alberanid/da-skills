@@ -431,18 +431,25 @@ put() { # src live mode owner group
 save() { # name json
     _tmp=$(mktemp "$ROOT/.$1.XXXXXX") && printf '%s\n' "$2" >"$_tmp" &&
         chmod 600 "$_tmp" && mv -f "$_tmp" "$ROOT/$1" || { err "cannot write $1"; return; }
-    [ -n "$STAGE_OUT" ] || return 0
-    if [ -L "$STAGE_OUT" ] || [ -L "$(dirname "$STAGE_OUT")" ]; then
-        err "evidence directory is a symlink: $STAGE_OUT"
-        return
+    # Best effort: a removed staging directory must not stop a mode.
+    if [ -n "$STAGE_OUT" ] && ! _why=$(save_evidence "$1" "$2" 2>&1); then
+        echo "warning: no evidence copy of $1: $_why" >&2
     fi
-    _own=$(metaof "$(dirname "$STAGE_OUT")") || { err "no staging directory for $STAGE_OUT"; return; }
+    return 0
+}
+
+save_evidence() { # name json; prints why it failed
+    if [ -L "$STAGE_OUT" ] || [ -L "$(dirname "$STAGE_OUT")" ]; then
+        echo "evidence directory is a symlink: $STAGE_OUT"
+        return 1
+    fi
+    [ -d "$(dirname "$STAGE_OUT")" ] || { echo "no staging directory for $STAGE_OUT"; return 1; }
+    _own=$(metaof "$(dirname "$STAGE_OUT")") || return 1
     _own=${_own#* * * }
     _own=${_own% *}:${_own#* }
     { [ -d "$STAGE_OUT" ] || mkdir -m 700 "$STAGE_OUT"; } && chown "$_own" "$STAGE_OUT" &&
         _tmp=$(mktemp "$STAGE_OUT/.$1.XXXXXX") && printf '%s\n' "$2" >"$_tmp" &&
-        chown "$_own" "$_tmp" && chmod 600 "$_tmp" && mv -f "$_tmp" "$STAGE_OUT/$1" ||
-        err "cannot write $STAGE_OUT/$1"
+        chown "$_own" "$_tmp" && chmod 600 "$_tmp" && mv -f "$_tmp" "$STAGE_OUT/$1"
 }
 
 invariants() {

@@ -29,8 +29,11 @@ and `boot_id.rearmed`, and, with `SUPERVISOR=none`, `rollback.log` and
 `apply.pid` (the detached apply's shell).
 
 With `STAGE_OUT` set, each JSON file is copied there, owned by the staging
-directory's owner, mode 0600. Evidence holds hashes, modes and probe results:
-keep secret values out of `probes()` and `check_target()`.
+directory's owner, mode 0600. The copies are best effort: when the staging
+directory is gone or cannot be written, the mode prints a `warning:` line and
+goes on; the markers in the transaction directory are what counts. Evidence
+holds hashes, modes and probe results: keep secret values out of `probes()`
+and `check_target()`.
 
 With systemd, the timer is the transient unit `<name>-<stamp>-rollback.timer`,
 made by `systemd-run --on-active=<ROLLBACK_AFTER>s` with `AccuracySec=1s`

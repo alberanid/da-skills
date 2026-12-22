@@ -629,6 +629,32 @@ class Shared:
                 self.assertEqual(copy.read_bytes(), (self.root / name).read_bytes())
                 self.assertEqual(copy.stat().st_mode & 0o7777, 0o600)
 
+        def test_removed_staging_dir_stops_no_mode(self):
+            stage = self.with_stage_out()
+            self.ok('--apply')
+            shutil.rmtree(stage)
+            for mode in ('--extend', '--accept'):
+                code, out, err = self.run_mode(mode)
+                self.assertEqual(code, 0, f'{mode}: {out}{err}')
+                self.assertIn('warning: no evidence copy of ', err)
+                if mode == '--extend':
+                    self.assertEqual(self.armed(), [self.root.name + '-rollback-1'])
+            self.assertFalse(stage.exists())
+            self.assertEqual(self.armed(), [])
+            (self.root / 'ACCEPTED.json').unlink()
+            self.ok('--rollback')
+            self.assertEqual(self.live.read_bytes(), b'old\n')
+
+        def test_symlinked_evidence_dir_is_not_written(self):
+            stage = self.with_stage_out()
+            target = Path(self.tmp.name) / 'elsewhere'
+            target.mkdir()
+            (stage / 'out').symlink_to(target)
+            code, out, err = self.run_mode('--apply')
+            self.assertEqual(code, 0, out + err)
+            self.assertIn('evidence directory is a symlink', err)
+            self.assertEqual(list(target.iterdir()), [])
+
         def status(self):
             line = self.ok('--status').splitlines()[-1]
             return json.loads(line.removeprefix('PASS status: '))

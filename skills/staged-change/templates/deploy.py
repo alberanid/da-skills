@@ -343,13 +343,20 @@ def save(name, data):
     raw = (json.dumps(data, indent=2, sort_keys=True) + '\n').encode()
     _write_atomic(ROOT / name, raw, 0o600)
     if STAGE_OUT:
-        out = Path(STAGE_OUT)
-        if out.is_symlink() or out.parent.is_symlink():
-            raise Fail('evidence directory is a symlink: ' + str(out))
-        owner = out.parent.stat()
-        out.mkdir(mode=0o700, exist_ok=True)
-        os.chown(out, owner.st_uid, owner.st_gid)
-        _write_atomic(out / name, raw, 0o600, (owner.st_uid, owner.st_gid))
+        try:  # best effort: a removed staging directory must not stop a mode
+            save_evidence(name, raw)
+        except (OSError, Fail) as exc:
+            print(f'warning: no evidence copy of {name}: {exc}', file=sys.stderr, flush=True)
+
+
+def save_evidence(name, raw):
+    out = Path(STAGE_OUT)
+    if out.is_symlink() or out.parent.is_symlink():
+        raise Fail('evidence directory is a symlink: ' + str(out))
+    owner = out.parent.stat()
+    out.mkdir(mode=0o700, exist_ok=True)
+    os.chown(out, owner.st_uid, owner.st_gid)
+    _write_atomic(out / name, raw, 0o600, (owner.st_uid, owner.st_gid))
 
 
 def invariants():
