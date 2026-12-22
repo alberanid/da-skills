@@ -24,6 +24,7 @@ from . import envs, fixtures, runner
 from .fixtures import Tx
 
 SELECTED = os.environ.get('STAGED_CHANGE_VM', '')
+LABEL = 'httpd_config_t'  # an SELinux type that /etc/app does not have by default
 TIMER_WINDOW = 60  # seconds: the transactions left to expire on their own
 
 
@@ -176,6 +177,26 @@ class Shared:
                                         + ' '.join(self.layout.journal_units(units))).stdout
             self.assertNotIn('Next, on', out)
 
+        def set_labels(self):
+            """Give the rearm files a label that is not the policy's."""
+            if self.ENV.selinux:
+                self.assertEqual(self.sh('getenforce').stdout.strip(), 'Enforcing')
+                for name in self.names('rearm'):
+                    self.machine.root(f'chcon -t {LABEL} {self.layout.live(self.txs[name])}')
+
+        def assert_labels(self):
+            """deploy.py keeps that label, applied and rolled back; deploy.sh
+            leaves the policy's, and says so when it applies."""
+            if not self.ENV.selinux:
+                return
+            for name in self.names('rearm'):
+                tx = self.txs[name]
+                with self.subTest(label=name):
+                    label = self.machine.root(f'stat -c %C {self.layout.live(tx)}').stdout
+                    self.assertEqual(label.split(':')[2], LABEL if tx.variant == 'py' else 'etc_t')
+                    log = self.machine.root(f'cat {self.layout.tx_dir(tx)}/apply.log').stdout
+                    self.assertEqual('non-default SELinux label' in log, tx.variant == 'sh', log)
+
         def names(self, prefix):
             return [n for n in self.txs if n.startswith(prefix)]
 
@@ -196,6 +217,7 @@ class Shared:
                 fixtures.build(self.layout, self.txs.values(), out)
                 self.machine.put(out, self.layout.stage)
             self.sh(f'{self.layout.sudo}sh {self.layout.stage}/setup.sh')
+            self.set_labels()
 
             applied = {}
             first = [n for n in self.txs if n not in self.names('crash')]
@@ -204,6 +226,7 @@ class Shared:
                 applied[name] = time.monotonic()
             for name in first:
                 self.assert_pending(name)
+            self.assert_labels()
             syslog = self.syslog()
             for name in first:
                 with self.subTest(syslog=name):
@@ -272,6 +295,7 @@ class Shared:
         def second_boot(self):
             for name in self.names('rearm'):
                 self.assert_rolled_back(name)
+            self.assert_labels()
             for name in self.names('keep') + self.names('ext'):
                 self.assert_accepted(name)
             journal = self.syslog(this_boot=True)

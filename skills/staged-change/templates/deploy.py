@@ -32,6 +32,7 @@ The modes that change state also send these lines to syslog (SYSLOG). Above
 that line, --apply and --rollback list what they did, --status describes the
 state, and the modes a person runs list the commands for the next steps.
 """
+import base64
 import datetime
 import difflib
 import fcntl
@@ -331,9 +332,49 @@ def wait_active(units, timeout=30):
                  'unit active: ' + unit, timeout)
 
 
-def _write_atomic(path, raw, mode, owner=None):
+def xattrs(path):
+    """Extended attributes in base64: user.*, POSIX ACL, SELinux label, file
+    capabilities. None: not readable. The IMA and EVM ones are left out: they
+    sign one content and one inode."""
+    found = {}
+    try:
+        names = os.listxattr(path)
+    except OSError:  # the filesystem has none
+        return found
+    for name in names:
+        if name in ('security.ima', 'security.evm'):
+            continue
+        try:
+            found[name] = base64.b64encode(os.getxattr(path, name)).decode()
+        except OSError:
+            found[name] = None
+    return found
+
+
+def set_xattrs(path, wanted):
+    """Give `path` the attributes `wanted` and take away the others, such as an
+    ACL inherited from its directory; return the names that could not be set."""
+    failed = []
+    have = xattrs(path)
+    for name in sorted(set(have) | set(wanted)):
+        try:
+            if name not in wanted:
+                if not name.startswith('security.'):  # those the kernel gives
+                    os.removexattr(path, name)
+            elif wanted[name] is None:
+                failed.append(name)
+            elif have.get(name) != wanted[name]:
+                os.setxattr(path, name, base64.b64decode(wanted[name]))
+        except OSError:
+            failed.append(name)
+    return failed
+
+
+def _write_atomic(path, raw, mode, owner=None, attrs=None):
     """Replace `path`. Synced, so that a crash leaves the old content or the
-    new, not the empty file that delayed allocation can leave."""
+    new, not the empty file that delayed allocation can leave. With `attrs`,
+    its extended attributes; returns the names of those that could not be set."""
+    failed = []
     fd, tmp = tempfile.mkstemp(dir=path.parent, prefix='.' + path.name + '.')
     try:
         with os.fdopen(fd, 'wb') as fh:
@@ -342,7 +383,11 @@ def _write_atomic(path, raw, mode, owner=None):
             os.fsync(fh.fileno())
         if owner is not None:
             os.chown(tmp, *owner)
-        os.chmod(tmp, mode)  # after chown, which may clear set-id bits
+        if attrs is not None:  # after chown, which clears file capabilities
+            failed = set_xattrs(tmp, attrs)
+        # After chown, which may clear set-id bits, and after the ACL, whose
+        # mask is the mode's group bits.
+        os.chmod(tmp, mode)
         os.replace(tmp, path)
     except BaseException:
         if os.path.lexists(tmp):
@@ -355,6 +400,7 @@ def _write_atomic(path, raw, mode, owner=None):
         pass  # not supported there (some FUSE filesystems); the file is in place
     finally:
         os.close(directory)
+    return failed
 
 
 def load(name):
@@ -814,7 +860,7 @@ def apply():
         if Path(live).exists():
             copy = f'{index:02d}-{Path(live).name}'
             shutil.copy2(live, previous_dir / copy)
-            previous[live] = dict(stat_of(live), copy=copy)
+            previous[live] = dict(stat_of(live), copy=copy, xattrs=xattrs(live))
         else:
             previous[live] = None
     created = sorted({str(d) for live in FILES for d in missing_parents(Path(live))}, key=len)
@@ -851,9 +897,12 @@ def apply():
             os.chmod(directory, 0o755)
             print('created ' + directory)
         for live, spec in FILES.items():
-            _write_atomic(Path(live), (ROOT / spec['src']).read_bytes(), spec['mode'],
-                          (_uid(spec['owner']), _gid(spec['group'])))
+            failed = _write_atomic(Path(live), (ROOT / spec['src']).read_bytes(), spec['mode'],
+                                   (_uid(spec['owner']), _gid(spec['group'])),
+                                   previous[live] and previous[live]['xattrs'])
             print(f"installed {live} ({spec['mode']:04o} {spec['owner']}:{spec['group']})")
+            if failed:
+                print(f"warning: not kept on {live}: {', '.join(failed)}")
         for key, value in SYSCTL.items():
             set_sysctl(key, value)
         for unit in ENABLE:
@@ -982,8 +1031,9 @@ def reload_step(command):
     emit('ran ' + shlex.join(command))
 
 
-def restore_file(live, previous):
-    """Put back the saved copy of `live`, or remove it if it was not there."""
+def restore_file(live, previous, errors):
+    """Put back the saved copy of `live`, or remove it if it was not there.
+    Attributes that cannot be set go to `errors`: the file itself is back."""
     if previous is None:
         if os.path.lexists(live):
             os.unlink(live)
@@ -992,9 +1042,12 @@ def restore_file(live, previous):
     raw = (ROOT / 'previous' / previous['copy']).read_bytes()
     if hashlib.sha256(raw).hexdigest() != previous['sha256']:
         raise Fail(f"saved copy damaged, not restored: {live} (previous/{previous['copy']})")
-    _write_atomic(Path(live), raw, int(previous['mode'], 8),
-                  (_uid(previous['owner']), _gid(previous['group'])))
+    failed = _write_atomic(Path(live), raw, int(previous['mode'], 8),
+                           (_uid(previous['owner']), _gid(previous['group'])),
+                           previous['xattrs'])
     emit(f"restored {live} ({previous['mode']} {previous['owner']}:{previous['group']})")
+    if failed:
+        errors.append(f"extended attributes not restored: {live}: {', '.join(failed)}")
 
 
 def rollback():
@@ -1045,7 +1098,7 @@ def rollback():
         attempt(restore_enablement, unit, state)
     for key, value in before.get('sysctl', {}).items():
         attempt(set_sysctl, key, value)
-    restored = [attempt(restore_file, live, before['previous'][live]) for live in FILES]
+    restored = [attempt(restore_file, live, before['previous'][live], errors) for live in FILES]
     for directory in reversed(before['created_dirs']):
         try:
             os.rmdir(directory)

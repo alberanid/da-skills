@@ -18,6 +18,7 @@ class Env:
     init: str = 'systemd'
     hostname: str = ''  # `uname -n`; '' means the name (set by cloud-init)
     sudo: str = 'sudo'  # how a cloud image's users run a command as root: sudo or doas
+    selinux: bool = False  # enforcing: labels are checked too
     python: str = ''  # the guest's `python3 --version` must start with it ('' unchecked)
 
     @property
@@ -64,7 +65,7 @@ def rocky9(build):
     # The deploy.py floor: Rocky 9's platform python3 is 3.9 (supported to 2032).
     return Env(name='rocky9', image_url=image, sums_url=image + '.CHECKSUM',
                sums_algo='sha256', memory_mb=1536, login='admin', scope='system',
-               variants=('py', 'sh'), python='Python 3.9.')
+               variants=('py', 'sh'), selinux=True, python='Python 3.9.')
 
 
 ENVS = {e.name: e for e in [

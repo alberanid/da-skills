@@ -427,10 +427,14 @@ EOF
 }
 
 # Synced before the rename, so that a crash leaves the old content or the new,
-# not the empty file that delayed allocation can leave.
+# not the empty file that delayed allocation can leave. The new inode has no
+# extended attributes but the policy's SELinux label: see not_kept().
 put() { # src live mode owner group
     _tmp=$(mktemp "$(dirname "$2")/.$(basename "$2").XXXXXX") || return 1
     if cp "$1" "$_tmp" && chown "$4:$5" "$_tmp" && chmod "$3" "$_tmp" && { sync; mv -f "$_tmp" "$2"; }; then
+        if command -v restorecon >/dev/null 2>&1; then
+            restorecon "$2" >/dev/null 2>&1 </dev/null || note "warning: restorecon failed: $2"
+        fi
         return 0
     fi
     rm -f "$_tmp"
@@ -773,6 +777,26 @@ validate_file() (
     "$@"
 )
 
+# The extended attributes of $1 that put() loses, as far as the host has tools
+# that show them (BusyBox has none).
+not_kept() {
+    _lost=
+    if command -v getfattr >/dev/null 2>&1; then
+        while read -r _x; do
+            case $_x in '' | '#'* | security.selinux | security.ima | security.evm) continue ;; esac
+            _lost=${_lost:+$_lost, }$_x
+        done <<EOF
+$(getfattr -m - --absolute-names "$1" 2>/dev/null)
+EOF
+    elif command -v getfacl >/dev/null 2>&1 && [ -n "$(getfacl -s "$1" 2>/dev/null)" ]; then
+        _lost='POSIX ACL'
+    fi
+    if command -v restorecon >/dev/null 2>&1 && [ -n "$(restorecon -n -v "$1" 2>/dev/null)" ]; then
+        _lost="${_lost:+$_lost, }non-default SELinux label"
+    fi
+    [ -z "$_lost" ] || note "warning: not kept on $1: $_lost"
+}
+
 pre_file() { # live src mode owner group base validator
     case $1$2 in
         *[!A-Za-z0-9._/@:+-]*) problem "unsupported characters in path: $1"; return 0 ;;
@@ -810,7 +834,7 @@ pre_file() { # live src mode owner group base validator
             problem "unreadable without root: $1"
         else
             case $_cur in
-                "$6"*) ;;
+                "$6"*) not_kept "$1" ;;
                 *) problem "live file differs from reviewed base: $1" ;;
             esac
         fi

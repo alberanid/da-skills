@@ -16,6 +16,7 @@ import pwd
 import shlex
 import shutil
 import signal
+import struct
 import subprocess
 import sys
 import tempfile
@@ -582,6 +583,117 @@ class Shared:
 
         def test_verify_before_apply_refuses(self):
             self.fails('--verify', 'before.json missing')
+
+        # --- extended attributes --------------------------------------------------
+
+        ACL = 'system.posix_acl_access'
+
+        @staticmethod
+        def acl(group):
+            """A POSIX ACL as the kernel stores it: 0640 plus `group`:r."""
+            none = 0xffffffff
+            entries = [(0x01, 6, none), (0x04, 4, none), (0x08, 4, group), (0x10, 4, none),
+                       (0x20, 0, none)]
+            return struct.pack('<I', 2) + b''.join(struct.pack('<HHI', *e) for e in entries)
+
+        def set_xattrs(self, path, **attrs):
+            try:
+                for name, value in attrs.items():
+                    os.setxattr(path, name.replace('__', '.'), value)
+            except OSError as exc:
+                self.skipTest(f'no extended attributes here: {exc}')
+
+        def xattrs(self, path):
+            return {n: os.getxattr(path, n) for n in os.listxattr(path)
+                    if not n.startswith('security.')}
+
+        def with_xattrs(self):
+            """The live file with an ACL and an attribute, its mode kept by the
+            change; returns them."""
+            if self.variant.TEMPLATE != 'deploy.py':
+                self.skipTest('deploy.sh does not keep them')
+            self.set_xattrs(self.live, user__note=b'\x00keep',
+                            system__posix_acl_access=self.acl(12))
+            self.cfg['files'] = [(str(self.live), 'app.conf', 0o640, self.sha(self.live))]
+            return self.xattrs(self.live)
+
+        def test_extended_attributes_are_kept_and_restored(self):
+            attrs = self.with_xattrs()
+            self.assertEqual(set(attrs), {'user.note', self.ACL})
+            self.assertNotIn('warning', self.ok('--apply'))
+            self.assertEqual(self.xattrs(self.live), attrs)
+            os.setxattr(self.live, 'user.note', b'changed while pending')
+            os.setxattr(self.live, 'user.new', b'added while pending')
+            self.ok('--rollback')
+            self.assertEqual(self.xattrs(self.live), attrs)
+            self.assertEqual(self.live.stat().st_mode & 0o7777, 0o640)
+
+        def test_staged_mode_wins_over_the_kept_acl(self):
+            attrs = self.with_xattrs()
+            self.cfg['files'] = [(str(self.live), 'app.conf', 0o600, self.sha(self.live))]
+            self.ok('--apply')
+            self.assertEqual(self.live.stat().st_mode & 0o7777, 0o600)
+            self.ok('--rollback')
+            self.assertEqual(self.xattrs(self.live), attrs)
+
+        def test_acl_inherited_from_the_directory_is_not_added(self):
+            if self.variant.TEMPLATE != 'deploy.py':
+                self.skipTest('deploy.sh does not remove it')
+            self.set_xattrs(self.etc, system__posix_acl_default=self.acl(12))
+            self.ok('--apply')
+            self.assertEqual(self.xattrs(self.live), {})
+            self.ok('--rollback')
+            self.assertEqual(self.xattrs(self.live), {})
+
+        def test_attribute_that_cannot_be_restored_is_reported(self):
+            if os.geteuid() == 0:
+                self.skipTest('running as root')
+            self.with_xattrs()
+            self.ok('--apply')
+            before = self.marker('before.json')
+            before['previous'][str(self.live)]['xattrs']['trusted.note'] = 'eA=='  # needs root
+            (self.root / 'before.json').write_text(json.dumps(before))
+            self.fails('--rollback', 'files restored, but extended attributes not restored: '
+                                     f'{self.live}: trusted.note')
+            self.assertEqual(self.live.read_bytes(), b'old\n')
+            self.assertTrue((self.root / 'ROLLED_BACK.json').exists())
+
+        def stub(self, name, body):
+            (self.bin / name).write_text('#!/bin/sh\n' + body)
+            (self.bin / name).chmod(0o755)
+
+        def test_attributes_that_sh_cannot_keep_are_named(self):
+            if self.variant.TEMPLATE != 'deploy.sh':
+                self.skipTest('deploy.py keeps them')
+            self.stub('getfattr', '[ "$1 $2 $3" = "-m - --absolute-names" ] || exit 1\n'
+                      'printf "# file: %s\\nsecurity.selinux\\nsystem.posix_acl_access\\n'
+                      'user.note\\n\\n" "$4"\n')
+            warning = (f'warning: not kept on {self.live}: system.posix_acl_access, user.note\n')
+            self.assertTrue(self.ok('--check').startswith(warning))
+            self.assertIn(warning, self.ok('--apply'))
+            # Without getfattr, getfacl still tells an ACL.
+            self.ok('--rollback')
+            shutil.rmtree(self.root)
+            (self.bin / 'getfattr').unlink()
+            if shutil.which('getfattr', path=self.env()['PATH']):
+                return
+            self.stub('getfacl', '[ "$1" = -s ] || exit 1\necho "group:adm:r--"\n')
+            self.assertTrue(self.ok('--check').startswith(
+                f'warning: not kept on {self.live}: POSIX ACL\n'))
+
+        def test_sh_relabels_what_it_installs_and_restores(self):
+            if self.variant.TEMPLATE != 'deploy.sh':
+                self.skipTest('deploy.py keeps the label')
+            self.stub('restorecon', 'echo "restorecon $*" >>"$STUB_STATE/calls"\n'
+                      '[ "$1" != -n ] || echo "Would relabel $3 from a_t to etc_t"\n'
+                      '[ ! -e "$STUB_STATE/fail-restorecon" ] || exit 1\n')
+            self.assertIn(f'warning: not kept on {self.live}: non-default SELinux label\n',
+                          self.ok('--apply'))
+            relabels = [c for c in self.calls() if c.startswith('restorecon /')]
+            self.assertEqual(relabels, [f'restorecon {self.live}', f'restorecon {self.dropin}'])
+            (self.state / 'fail-restorecon').touch()  # best effort
+            self.assertIn(f'warning: restorecon failed: {self.live}\n', self.ok('--rollback'))
+            self.assertEqual(self.live.read_bytes(), b'old\n')
 
         # --- accept --------------------------------------------------------------
 

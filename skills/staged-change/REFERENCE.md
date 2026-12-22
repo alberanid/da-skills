@@ -12,7 +12,7 @@ script. Both variants write the same JSON markers (the keys below):
 | `deploy.py` or `deploy.sh`, staged files | `apply.sh` | the reviewed change |
 | `previous/` | `--apply` | originals, `NN-<basename>`, modes preserved |
 | `apply.log`, `apply.exit` | `--apply-detached` | the detached apply's output, and its exit status once it ends; `apply.log` claims the transaction |
-| `before.json` | `--apply` | `previous` (hash/mode/owner/group/copy, or null), `created_dirs`, `boot_id`; its presence makes the transaction used |
+| `before.json` | `--apply` | `previous` (hash/mode/owner/group/copy, `xattrs` in `deploy.py`, or null), `created_dirs`, `boot_id`; its presence makes the transaction used |
 | `timer.json` | `--apply`, `--extend` | armed timer (unit, or PID without systemd), `generation`, `seconds`, `armed_at`, `rollback_at` |
 | `verified.json` | `--apply`, `--verify`, `--accept` | last passing verification |
 | `boot.json` | `--boot` | the boot that re-armed the window (`ON_BOOT='rearm'`) |
@@ -257,6 +257,24 @@ the modes from a login session over `ssh`, not through `sudo -u`, which leaves
 no `XDG_RUNTIME_DIR` and so no user bus. Without systemd (`SUPERVISOR=none`)
 the `sleep` timer survives logout unless logind runs with
 `KillUserProcesses=yes`.
+
+## Extended attributes
+
+Installing and restoring a file replaces its inode. `deploy.py` gives the new
+one the extended attributes the live file had: `user.*`, POSIX ACL, file
+capabilities, SELinux label. The staged mode still decides the group bits,
+which are the ACL's mask. One it cannot set is named: `warning: not kept on
+<live>: <names>` at the apply, `extended attributes not restored` in `errors`
+at the rollback, whose files are back all the same. A file that is new gets
+what its directory gives it. `before.json`, and so its evidence copy, holds
+the values.
+
+BusyBox has no tools for them, so `deploy.sh` keeps none. It runs `restorecon`
+on what it installs and restores where that exists, which gives the policy's
+label. `--check` and `--apply` print `warning: not kept on <live>: …` for what
+gets lost, where `getfattr`, `getfacl` or `restorecon` can show it: use
+`deploy.py` for that file, or set the ACL or label again in both `reload()`
+and `rollback_reload()`. Without those tools nothing warns.
 
 ## Changes beyond file installs
 

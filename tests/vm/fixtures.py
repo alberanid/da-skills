@@ -108,7 +108,7 @@ def render(layout, tx):
         'backup_base': layout.base, 'require_root': not layout.user,
         'rollback_after': tx.window,
         'stage_out': f'{layout.stage}/{tx.name}/out', 'on_expiry': 'rollback', 'syslog': True,
-        'secret_files': [], 'on_boot': tx.on_boot,
+        'probe_wait': 30, 'secret_files': [], 'on_boot': tx.on_boot,
         'boot_unit_dir': None if tx.variant == 'py' else '', 'init_dir': '/etc',
         'files': [(layout.live(tx), tx.src, 0o644,
                    hashlib.sha256(tx.old.encode()).hexdigest()[:16])],
