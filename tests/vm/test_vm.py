@@ -40,6 +40,8 @@ def transactions(env):
     return [
         # rolled back by the boot hook, with the on_rollback() alert
         Tx('rb1', a, timer=timer), Tx('rb2', b, timer=timer),
+        # a removed file, back after the boot hook's rollback
+        Tx('rm1', a, timer=timer, remove=True), Tx('rm2', b, timer=timer, remove=True),
         # re-armed on the first boot, rolled back on the second
         Tx('rearm1', a, on_boot='rearm'), Tx('rearm2', b, on_boot='rearm'),
         # re-armed on the first boot, then accepted: the second boot changes nothing
@@ -106,7 +108,16 @@ class Shared:
             return json.loads(line[-1][len('PASS status: '):])
 
         def live(self, name):
-            return self.machine.root(f'cat {self.layout.live(self.txs[name])}').stdout
+            live = self.layout.live(self.txs[name])
+            return self.machine.root(f'if [ -e {live} ]; then cat {live}; else echo absent; fi'
+                                     ).stdout
+
+        def assert_enabled(self, name, want):
+            """The unit of a transaction that removes it."""
+            tx = self.txs[name]
+            if tx.timer and tx.remove:
+                state = self.sh(f'{self.layout.systemctl} is-enabled {tx.src}', check=False)
+                self.assertEqual(state.stdout.strip() == 'enabled', want, state.stdout)
 
         def calendar(self, name):
             """The loaded OnCalendar of a timer transaction's unit."""
@@ -143,6 +154,7 @@ class Shared:
                 self.assertEqual(self.live(name), self.txs[name].old)
                 if self.txs[name].timer:
                     self.assertNotIn('00/15', self.calendar(name))
+                self.assert_enabled(name, True)
 
         def assert_pending(self, name, armed=True):
             with self.subTest(pending=name):
@@ -152,8 +164,9 @@ class Shared:
                 self.assertEqual(state['timer_active'], armed)
                 self.assertTrue(state['boot_hook'])
                 self.assertEqual(self.live(name), self.txs[name].new)
-                if self.txs[name].timer:
+                if self.txs[name].timer and not self.txs[name].remove:
                     self.assertIn('00/15', self.calendar(name))
+                self.assert_enabled(name, False)
 
         def assert_accepted(self, name):
             with self.subTest(accepted=name):
@@ -272,7 +285,7 @@ class Shared:
             self.assert_unattended_quiet('rollback', timers)
 
         def first_boot(self):
-            rolled_back = self.names('rb') + self.names('chain')
+            rolled_back = self.names('rb') + self.names('rm') + self.names('chain')
             for name in rolled_back:
                 self.assert_rolled_back(name)
             alerts = self.alerts()

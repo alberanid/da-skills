@@ -56,6 +56,13 @@ def busybox_applets():
 STUB_SYSTEMCTL = r'''#!/bin/sh
 echo "systemctl $*" >>"$STUB_STATE/calls"
 [ "$1" != --user ] || shift
+case "$1" in is-enabled | enable | disable) # unitfile-X: the path of X's unit file
+    if [ -e "$STUB_STATE/unitfile-$2" ] && [ ! -e "$(cat "$STUB_STATE/unitfile-$2")" ]; then
+        [ "$1" != is-enabled ] || echo not-found
+        echo "Unit $2 does not exist" >&2
+        exit 1
+    fi ;;
+esac
 case "$1" in
 is-active)
     case "$2" in
@@ -174,8 +181,9 @@ class PythonVariant(Variant):
     def render(self, cfg):
         files = {}
         for live, src, mode, base, *validate in cfg['files']:
-            files[live] = {'src': src, 'mode': mode, 'owner': cfg['owner'], 'group': cfg['group'],
-                           'base': base}
+            files[live] = {'src': src, 'base': base}
+            if src is not None:  # None removes the live file
+                files[live].update(mode=mode, owner=cfg['owner'], group=cfg['group'])
             if validate:
                 files[live]['validate'] = validate[0]
             if live in cfg['secret_files']:
@@ -231,6 +239,7 @@ class ShVariant(Variant):
     def render(self, cfg):
         q = shlex.quote
         lines = '\n'.join(
+            f'{live} - - - - {base or "-"}' if src is None else  # - removes the live file
             f'{live} {src} {mode:04o} {cfg["owner"]} {cfg["group"]} {base or "-"} '
             f'{" ".join(validate[0]) if validate else ""}'.rstrip()
             for live, src, mode, base, *validate in cfg['files'])
@@ -583,6 +592,104 @@ class Shared:
 
         def test_verify_before_apply_refuses(self):
             self.fails('--verify', 'before.json missing')
+
+        # --- removing files --------------------------------------------------------
+
+        def with_removal(self):
+            """A change that installs the live file and removes etc/old.conf."""
+            gone = self.etc / 'old.conf'
+            gone.write_bytes(b'legacy\n')
+            gone.chmod(0o604)
+            self.cfg['files'][1] = (str(gone), None, None, self.sha(gone)[:16])
+            return gone
+
+        def test_removed_file_comes_back_on_rollback(self):
+            gone = self.with_removal()
+            self.assertIn('2 files match their reviewed base', self.ok('--check'))
+            out = self.ok('--apply')
+            self.assertIn(f'\nremoved {gone}\n', out)
+            self.assertFalse(gone.exists())
+            self.assertEqual(self.live.read_bytes(), b'new\n')
+            self.assertIsNone(self.marker('verified.json')['files'][str(gone)])
+            self.assertEqual(self.marker('before.json')['previous'][str(gone)]['mode'], '0604')
+            self.ok('--verify')
+            self.assertIn(f'restored {gone} (0604 ', self.ok('--rollback'))
+            self.assertEqual(gone.read_bytes(), b'legacy\n')
+            self.assertEqual(gone.stat().st_mode & 0o7777, 0o604)
+
+        def test_removal_can_be_the_whole_change(self):
+            gone = self.with_removal()
+            del self.cfg['files'][0]
+            self.ok('--apply')
+            self.ok('--accept')
+            self.assertFalse(gone.exists())
+            self.assertEqual(self.live.read_bytes(), b'old\n')
+
+        def test_removal_needs_the_reviewed_file(self):
+            gone = self.with_removal()
+            gone.write_bytes(b'edited\n')
+            self.fails('--apply', f'live file differs from reviewed base: {gone}')
+            gone.unlink()
+            self.fails('--apply', f'live file missing: {gone}')
+            self.cfg['files'][1] = (str(gone), None, None, '')
+            shutil.rmtree(self.root)
+            self.fails('--check', f'removing a file needs its base: {gone}')
+
+        def test_removed_file_that_reappears(self):
+            gone = self.with_removal()
+            self.ok('--apply')
+            gone.write_bytes(b'by hand\n')
+            self.fails('--verify', f'live file exists, expected removed: {gone}')
+            self.fails('--rollback', f'changed outside this transaction, nothing restored: {gone}')
+            self.assertEqual(self.live.read_bytes(), b'new\n')
+            gone.unlink()
+            gone.mkdir()
+            self.fails('--rollback', f'changed outside this transaction, nothing restored: {gone}')
+            gone.rmdir()
+            self.ok('--rollback')
+            self.assertEqual(gone.read_bytes(), b'legacy\n')
+
+        def test_disabled_unit_can_lose_its_file(self):
+            gone = self.with_removal()
+            (self.state / 'unitfile-old.service').write_text(str(gone))
+            (self.state / 'enabled-old.service').write_text('enabled\n')
+            self.cfg['disable'] = ['old.service']
+            self.ok('--apply')
+            self.assertFalse(gone.exists())
+            self.assertEqual(self.enabled('old.service'), 'disabled')
+            self.assertTrue(self.ok('--diff').endswith('PASS diff: 0 of 2 files differ\n'))
+            self.assertNotIn('old.service', self.ok('--diff'))
+            self.ok('--verify')
+            self.ok('--rollback')
+            self.assertTrue(gone.exists())
+            self.assertEqual(self.enabled('old.service'), 'enabled')
+
+        def test_diff_shows_a_removal(self):
+            gone = self.with_removal()
+            out = self.ok('--diff')
+            self.assertIn(f'{gone}: removed\n', out)
+            if self.shows_diffs():
+                self.assertIn(f'--- {gone}\n+++ /dev/null\n', out)
+                self.assertIn('\n-legacy\n', out)
+            self.assertTrue(out.endswith('PASS diff: 2 of 2 files differ\n'))
+            self.cfg['secret_files'] = [str(gone)]
+            shutil.rmtree(self.root)
+            out = self.ok('--diff')
+            self.assertIn(f'{gone}: removed\n', out)
+            self.assertNotIn('legacy', out)
+            self.ok('--apply')
+            self.assertTrue(self.ok('--diff').endswith('PASS diff: 0 of 2 files differ\n'))
+
+        def shows_diffs(self):
+            return (self.variant.TEMPLATE == 'deploy.py'
+                    or shutil.which('diff', path=self.env()['PATH']) is not None)
+
+        def test_user_scope_removes_only_own_files(self):
+            if os.geteuid() == 0:
+                self.skipTest('running as root')
+            self.cfg['scope'] = 'user'
+            self.cfg['files'] = [('/etc/passwd', None, None, self.sha('/etc/passwd'))]
+            self.fails('--check', f'user scope removes files owned by {OWNER} only: /etc/passwd')
 
         # --- extended attributes --------------------------------------------------
 
@@ -1427,8 +1534,10 @@ class Shared:
 
         def test_failed_step_rolls_back_everything(self):
             self.with_steps()
-            (self.state / 'fail-disable-old.service').touch()
-            out = self.fails('--apply', 'systemctl disable old.service')
+            self.cfg['enable'].append('late.timer')
+            (self.state / 'fail-enable-late.timer').touch()
+            out = self.fails('--apply', 'systemctl enable late.timer')
+            self.assertIn('\ndisabled old.service\n', out)
             self.assertIn('PASS rolled back', out)
             self.assertEqual(self.live.read_bytes(), b'old\n')
             self.assertEqual(self.kernel('vm.swappiness'), ['60'])

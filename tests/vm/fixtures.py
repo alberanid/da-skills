@@ -4,7 +4,8 @@ renderers so that both suites fill the templates the same way.
 A transaction changes one file from '<name> old' to '<name> new': a plain
 file in <app>/<name>.conf, or with `timer` set a real timer unit
 <name>.timer whose OnCalendar goes from hourly to every 15 minutes, reloaded
-and restarted on apply and on rollback. It is staged as the skill stages it
+and restarted on apply and on rollback. With `remove` it deletes that file
+instead, a timer unit being disabled as well. It is staged as the skill stages it
 (script, staged file and a filled apply.sh in ~/.staged-change/stage/<name>)
 and applied with apply.sh: `sudo sh` (or `doas sh`) in system scope, `sh` as the user in
 user scope.
@@ -21,6 +22,7 @@ if str(TESTS) not in sys.path:  # run as tests/vm/... from outside `discover -s 
     sys.path.insert(0, str(TESTS))
 import test_staged_change as t  # noqa: E402
 
+ABSENT = 'absent\n'  # what the suite reads for a live file that is not there
 OLD_CALENDAR, NEW_CALENDAR = 'hourly', '*:0/15'
 
 
@@ -37,6 +39,7 @@ class Tx:
     after: Optional[str] = None  # the base transaction's name
     window: int = 1800
     timer: bool = False  # change a timer unit instead of a plain file
+    remove: bool = False  # delete the file (and disable the timer unit)
 
     @property
     def script(self):
@@ -52,6 +55,8 @@ class Tx:
 
     @property
     def new(self):
+        if self.remove:
+            return ABSENT
         return timer_unit(NEW_CALENDAR) if self.timer else f'{self.name} new\n'
 
 
@@ -110,12 +115,13 @@ def render(layout, tx):
         'stage_out': f'{layout.stage}/{tx.name}/out', 'on_expiry': 'rollback', 'syslog': True,
         'probe_wait': 30, 'secret_files': [], 'on_boot': tx.on_boot,
         'boot_unit_dir': None if tx.variant == 'py' else '', 'init_dir': '/etc',
-        'files': [(layout.live(tx), tx.src, 0o644,
+        'files': [(layout.live(tx), None if tx.remove else tx.src, 0o644,
                    hashlib.sha256(tx.old.encode()).hexdigest()[:16])],
-        'reload': ([[*systemctl, 'daemon-reload'], [*systemctl, 'restart', tx.src]]
-                   if tx.timer else []),
-        'units': [tx.src] if tx.timer else [], 'protected_paths': [], 'protected_units': [],
-        'enable': [], 'disable': [], 'sysctl': {},
+        'reload': ([[*systemctl, 'daemon-reload']] if tx.timer else [])
+                  + ([[*systemctl, 'restart', tx.src]] if tx.timer and not tx.remove else []),
+        'units': [tx.src] if tx.timer and not tx.remove else [],
+        'protected_paths': [], 'protected_units': [],
+        'enable': [], 'disable': [tx.src] if tx.timer and tx.remove else [], 'sysctl': {},
         'after': f'{layout.base}/{tx.after}-{layout.stamp}' if tx.after else None,
     }
     if not layout.systemd:
@@ -143,7 +149,7 @@ def apply_sh(layout, tx):
             ("B='/root/.staged-change/transactions'", f"B='{layout.base}'"),
             ('T="$B/<name>-<stamp>"', f'T="$B/{tx.name}-{layout.stamp}"'),
             ("SCRIPT='deploy.py'", f"SCRIPT='{tx.script}'"),
-            ("'<staged file>'", shlex.quote(tx.src))]:
+            (""" '<staged file>'""", '' if tx.remove else ' ' + shlex.quote(tx.src))]:
         if text.count(old) != 1:
             raise AssertionError(f'apply.sh changed: no single {old!r}')
         text = text.replace(old, new)
@@ -160,12 +166,13 @@ def build(layout, txs, out):
     (run as the scope's user: root, or the login user)."""
     q = shlex.quote
     setup = ['set -eu', f'mkdir -p {q(layout.app_dir)} {q(layout.unit_dir)}']
-    timers = []
+    timers, enabled = [], []
     for tx in txs:
         d = Path(out) / tx.name
         d.mkdir(parents=True)
         (d / tx.script).write_text(render(layout, tx))
-        (d / tx.src).write_text(tx.new)
+        if not tx.remove:
+            (d / tx.src).write_text(tx.new)
         (d / 'apply.sh').write_text(apply_sh(layout, tx))
         setup.append(f'printf %s {q(tx.old)} >{q(layout.live(tx))}')
         if tx.timer:
@@ -173,7 +180,11 @@ def build(layout, txs, out):
             setup.append(f"printf '[Service]\\nType=oneshot\\nExecStart=/bin/true\\n' "
                          f'>{q(service)}')
             timers.append(tx.src)
+            if tx.remove:
+                enabled.append(tx.src)
     if timers:
         setup += [f'{layout.systemctl} daemon-reload',
                   f'{layout.systemctl} start {" ".join(timers)}']
+    if enabled:
+        setup.append(f'{layout.systemctl} enable {" ".join(enabled)}')
     (Path(out) / 'setup.sh').write_text('\n'.join(setup) + '\n')

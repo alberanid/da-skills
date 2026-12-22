@@ -91,10 +91,12 @@ AFTER = None               # e.g. Path('/root/.staged-change/transactions/<first
 # check run on the staged copy by --check and by --apply before arming; '%s'
 # in an argument becomes the staged file's path. Non-zero refuses the apply.
 # Optional 'secret': True: --diff names the file but prints none of its content.
+# 'src': None removes the live file; it needs 'base', and no mode or owner.
 FILES = {
     # '/etc/ssh/sshd_config': {'src': 'sshd_config', 'mode': 0o644,
     #                          'owner': 'root', 'group': 'root', 'base': '0123456789ab',
     #                          'validate': ['sshd', '-t', '-f', '%s']},
+    # '/etc/ssh/sshd_config.d/old.conf': {'src': None, 'base': 'ba9876543210'},
 }
 # Commands run after installing, and again after restoring. Validators that
 # need the installed file (a config with includes: nft -c -f, nginx -t) go
@@ -104,10 +106,10 @@ RELOAD = [
     # ['systemctl', 'restart', 'example.service'],
 ]
 ROLLBACK_RELOAD = None     # a different list when RELOAD does not fit the restore
-# Units the change enables or disables (`systemctl enable`/`disable` after the
-# file installs, before RELOAD); rollback restores the recorded is-enabled
-# state. Only units that are enabled, disabled or (ENABLE: installed by FILES)
-# not found yet.
+# Units the change enables (`systemctl enable` after the file installs, before
+# RELOAD) or disables (before the files, which may remove the unit's); rollback
+# restores the recorded is-enabled state. Only units that are enabled, disabled
+# or (ENABLE: installed by FILES) not found yet.
 ENABLE = []                # e.g. ['example.timer']
 DISABLE = []
 # Runtime sysctl values, set with `sysctl -w` after the file installs; rollback
@@ -262,6 +264,11 @@ def sha(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
 
+def staged_sha(spec):
+    """The hash of the live file once applied; None when it is removed."""
+    return None if spec['src'] is None else sha(ROOT / spec['src'])
+
+
 def norm(value):
     return json.loads(json.dumps(value, sort_keys=True))
 
@@ -305,6 +312,15 @@ def meta_changes(path, spec):
 def enablement(unit):
     """`systemctl is-enabled`; 'not-found' for a unit without a unit file."""
     return systemctl('is-enabled', unit) or 'not-found'
+
+
+def enablement_changes():
+    """(unit, state, wanted) for ENABLE and DISABLE units not as wanted. One
+    whose unit file FILES removed is as disabled as it gets."""
+    states = [(unit, enablement(unit), 'enabled') for unit in ENABLE]
+    states += [(unit, enablement(unit), 'disabled') for unit in DISABLE]
+    return [(unit, state, want) for unit, state, want in states
+            if state != want and (want, state) != ('disabled', 'not-found')]
 
 
 def sysctl(key):
@@ -393,13 +409,7 @@ def _write_atomic(path, raw, mode, owner=None, attrs=None):
         if os.path.lexists(tmp):
             os.unlink(tmp)
         raise
-    directory = os.open(path.parent, os.O_RDONLY)
-    try:
-        os.fsync(directory)
-    except OSError:
-        pass  # not supported there (some FUSE filesystems); the file is in place
-    finally:
-        os.close(directory)
+    fsync_dir(path.parent)
     return failed
 
 
@@ -615,6 +625,16 @@ def disarm(unit=None):
         raise Fail('rollback timer still active: ' + unit + '.timer')
 
 
+def fsync_dir(path):
+    directory = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(directory)
+    except OSError:
+        pass  # not supported there (some FUSE filesystems); the file is in place
+    finally:
+        os.close(directory)
+
+
 def validate(live, spec):
     """Run the file's validator on its staged copy; the problem text, or None."""
     command = spec.get('validate')
@@ -641,7 +661,11 @@ def user_scope_problems():
     me = pwd.getpwuid(os.geteuid()).pw_name
     problems = [f'user scope installs files owned by {me} only: {live}'
                 for live, spec in FILES.items()
-                if str(spec['owner']) not in (me, str(os.geteuid()))]
+                if spec['src'] is not None and str(spec['owner']) not in (me, str(os.geteuid()))]
+    problems += [f'user scope removes files owned by {me} only: {live}'
+                 for live, spec in FILES.items()
+                 if spec['src'] is None and Path(live).is_file()
+                 and Path(live).stat().st_uid != os.geteuid()]
     try:
         linger = run('loginctl', 'show-user', me, '-p', 'Linger', '--value', check=False)
     except OSError:
@@ -701,7 +725,11 @@ def preflight():
     for live, spec in FILES.items():
         path = Path(live)
         base = spec['base']
-        if not (ROOT / spec['src']).is_file():
+        if spec['src'] is None:
+            if not base:
+                problems.append('removing a file needs its base: ' + live)
+                continue
+        elif not (ROOT / spec['src']).is_file():
             problems.append('staged file missing: ' + spec['src'])
         elif problem := validate(live, spec):
             problems.append(problem)
@@ -764,16 +792,18 @@ def apply_steps(*steps):
 
 
 def content_diff(live, old, new, secret):
-    """Unified diff lines from the live content (None: absent) to the staged."""
+    """Unified diff lines from the live content (None: absent) to the staged
+    (None: removed)."""
     if secret:
         return [f'{live}: content differs (secret: not shown)']
     source = live if old is not None else '/dev/null'
-    if b'\0' in (old or b'') + new:
-        return [f'Binary files {source} and {live} (staged) differ']
+    target = live + ' (staged)' if new is not None else '/dev/null'
+    if b'\0' in (old or b'') + (new or b''):
+        return [f'Binary files {source} and {target} differ']
     lines = []
     for line in difflib.unified_diff(
             (old or b'').decode(errors='replace').splitlines(keepends=True),
-            new.decode(errors='replace').splitlines(keepends=True), source, live + ' (staged)'):
+            (new or b'').decode(errors='replace').splitlines(keepends=True), source, target):
         lines.append(line[:-1] if line.endswith('\n')
                      else line + '\n\\ No newline at end of file')
     return lines
@@ -783,8 +813,8 @@ def diff():
     """What --apply would change in each file, as the file is now."""
     problems, differ = [], 0
     for live, spec in FILES.items():
-        staged = ROOT / spec['src']
-        if not staged.is_file():
+        removal = spec['src'] is None
+        if not removal and not (ROOT / spec['src']).is_file():
             problems.append('staged file missing: ' + spec['src'])
             continue
         old = None
@@ -794,8 +824,10 @@ def diff():
         except PermissionError:
             problems.append('unreadable without root: ' + live)
             continue
-        new = staged.read_bytes()
-        if old is None:
+        new = None if removal else (ROOT / spec['src']).read_bytes()
+        if removal:
+            lines = [] if old is None else [f'{live}: removed']
+        elif old is None:
             lines = [f"{live}: new file, mode {spec['mode']:04o} {spec['owner']}:{spec['group']}"]
         else:
             lines = [f'{live}: {key} {was} -> {will}'
@@ -805,9 +837,8 @@ def diff():
         if lines:
             differ += 1
             print('\n'.join(lines))
-    for unit, want in [(u, 'enabled') for u in ENABLE] + [(u, 'disabled') for u in DISABLE]:
-        if enablement(unit) != want:
-            print(f'{unit}: {enablement(unit)} -> {want}')
+    for unit, state, want in enablement_changes():
+        print(f'{unit}: {state} -> {want}')
     for key, value in SYSCTL.items():
         try:
             if sysctl(key) != ' '.join(str(value).split()):
@@ -823,12 +854,14 @@ def diff():
 def verify():
     before = load('before.json')
     for live, spec in FILES.items():
-        if (not Path(live).is_file() or sha(live) != sha(ROOT / spec['src'])
+        if spec['src'] is None:
+            if os.path.lexists(live):
+                raise Fail('live file exists, expected removed: ' + live)
+        elif (not Path(live).is_file() or sha(live) != staged_sha(spec)
                 or meta_changes(live, spec)):
             raise Fail('live file does not match staged content/mode/owner: ' + live)
-    for unit, want in [(u, 'enabled') for u in ENABLE] + [(u, 'disabled') for u in DISABLE]:
-        if enablement(unit) != want:
-            raise Fail(f'unit {enablement(unit)}, expected {want}: {unit}')
+    for unit, state, want in enablement_changes():
+        raise Fail(f'unit {state}, expected {want}: {unit}')
     for key, value in SYSCTL.items():
         if sysctl(key) != ' '.join(str(value).split()):
             raise Fail(f'sysctl {key} is {sysctl(key)}, expected {value}')
@@ -838,7 +871,8 @@ def verify():
         raise Fail('invariants changed: ' + ', '.join(diff))
     what = check_target()
     save('verified.json', {'at': now(), 'transaction': str(ROOT), 'target': what,
-                           'files': {live: stat_of(live) for live in FILES},
+                           'files': {live: None if spec['src'] is None else stat_of(live)
+                                     for live, spec in FILES.items()},
                            'units_active': UNITS, 'invariants_unchanged': True})
     if MODE == '--verify' and not settled():
         pending_steps()
@@ -896,7 +930,15 @@ def apply():
             Path(directory).mkdir(mode=0o755)
             os.chmod(directory, 0o755)
             print('created ' + directory)
+        for unit in DISABLE:
+            systemctl('disable', unit, check=True)
+            print('disabled ' + unit)
         for live, spec in FILES.items():
+            if spec['src'] is None:
+                os.unlink(live)
+                fsync_dir(Path(live).parent)
+                print('removed ' + live)
+                continue
             failed = _write_atomic(Path(live), (ROOT / spec['src']).read_bytes(), spec['mode'],
                                    (_uid(spec['owner']), _gid(spec['group'])),
                                    previous[live] and previous[live]['xattrs'])
@@ -908,9 +950,6 @@ def apply():
         for unit in ENABLE:
             systemctl('enable', unit, check=True)
             print('enabled ' + unit)
-        for unit in DISABLE:
-            systemctl('disable', unit, check=True)
-            print('disabled ' + unit)
         for command in RELOAD:
             reload_step(command)
         verify()
@@ -1079,8 +1118,9 @@ def rollback():
     # manual fix, and overwriting it would be worse than leaving it.
     for live, spec in FILES.items():
         previous = before['previous'][live]
-        current = sha(live) if Path(live).is_file() else None
-        if current not in {sha(ROOT / spec['src']), previous and previous['sha256']}:
+        current = (sha(live) if Path(live).is_file()
+                   else 'not a file' if os.path.lexists(live) else None)
+        if current not in {staged_sha(spec), previous and previous['sha256']}:
             raise Fail('changed outside this transaction, nothing restored: ' + live)
     # From here every step runs whatever the others do: a sysctl key that is
     # gone or a failing restart must not keep the files from being restored.
@@ -1092,13 +1132,15 @@ def rollback():
             return False
         return True
 
-    # The inverse order of apply: enablement while the unit files are still
-    # there to disable, then sysctl, then the files.
-    for unit, state in before.get('enablement', {}).items():
-        attempt(restore_enablement, unit, state)
+    # The inverse order of apply: ENABLE while the unit files are still there
+    # to disable, then sysctl, the files, and DISABLE once its files are back.
+    for unit in ENABLE:
+        attempt(restore_enablement, unit, before['enablement'][unit])
     for key, value in before.get('sysctl', {}).items():
         attempt(set_sysctl, key, value)
     restored = [attempt(restore_file, live, before['previous'][live], errors) for live in FILES]
+    for unit in DISABLE:
+        attempt(restore_enablement, unit, before['enablement'][unit])
     for directory in reversed(before['created_dirs']):
         try:
             os.rmdir(directory)

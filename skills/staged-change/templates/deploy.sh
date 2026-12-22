@@ -88,16 +88,18 @@ AFTER=                       # e.g. /root/.staged-change/transactions/<first>-<s
 # arming: the rest of the line, split on blanks (no quoting), with %s replaced
 # by the staged file's path. Paths: [A-Za-z0-9._/@:+-] only.
 #   /etc/ssh/sshd_config sshd_config 0644 root root 0123456789ab sshd -t -f %s
+# - as staged file, mode, owner and group removes the live file; base stays.
+#   /etc/ssh/sshd_config.d/old.conf - - - - ba9876543210
 FILES='
 '
 SECRET_FILES=''              # live paths whose content --diff does not print
 UNITS=''                     # must be active before and after (waited for)
 PROTECTED_PATHS=''           # other files that must keep content, mode, owner
 PROTECTED_UNITS=''           # units that must not restart
-# Units the change enables or disables (systemctl enable/disable after the
-# file installs, before reload); rollback restores the recorded is-enabled
-# state. Only units that are enabled, disabled or (ENABLE: installed by FILES)
-# not found yet. Needs systemd.
+# Units the change enables (systemctl enable after the file installs, before
+# reload) or disables (before the files, which may remove the unit's); rollback
+# restores the recorded is-enabled state. Only units that are enabled, disabled
+# or (ENABLE: installed by FILES) not found yet. Needs systemd.
 ENABLE=''
 DISABLE=''
 # Runtime sysctl values, one "key value" line each, set with sysctl -w after
@@ -115,7 +117,9 @@ reload() {
     : # systemctl daemon-reload && systemctl restart example.service
 }
 
-# Run after restoring the originals.
+# Run after restoring the originals. A && chain stops at its first failure:
+# where a later command must run all the same, write one that does not:
+# rc=0; a || rc=1; b || rc=1; return $rc
 rollback_reload() {
     reload
 }
@@ -342,6 +346,11 @@ lsmeta() {
     printf '%o%03o %s %s %s %s\n' "$_special" "$_bits" "$3" "$4" "$_uid" "$_gid"
 }
 
+# The hash of a FILES line's live file once applied; - when it is removed.
+staged_sha() { # src
+    if [ "$1" = - ]; then echo -; else sha "$ROOT/$1"; fi
+}
+
 # "sha256 mode owner group"
 statof() {
     _mt=$(metaof "$1") && _sum=$(sha "$1") || return 1
@@ -364,6 +373,12 @@ meta_changes() {
 enablement() {
     _en=$(sctl is-enabled "$1" 2>/dev/null </dev/null)
     printf '%s\n' "${_en:-not-found}"
+}
+
+# Whether $1, the state of a DISABLE unit, is what the change wants: one whose
+# unit file FILES removed is as disabled as it gets.
+is_disabled() {
+    case $1 in disabled | not-found) ;; *) return 1 ;; esac
 }
 
 squeeze() {
@@ -797,10 +812,17 @@ EOF
     [ -z "$_lost" ] || note "warning: not kept on $1: $_lost"
 }
 
-pre_file() { # live src mode owner group base validator
-    case $1$2 in
-        *[!A-Za-z0-9._/@:+-]*) problem "unsupported characters in path: $1"; return 0 ;;
-    esac
+pre_removal() { # live base
+    [ "$2" != - ] || problem "removing a file needs its base: $1"
+    if [ "$SCOPE" = user ] && [ -f "$1" ]; then
+        case $(metaof "$1") in
+            *" $(id -u) "*) ;;
+            *) problem "user scope removes files owned by $ME only: $1" ;;
+        esac
+    fi
+}
+
+pre_staged() { # live src mode owner group base validator
     [ "$SCOPE" != user ] || [ "$4" = "$ME" ] || [ "$4" = "$(id -u)" ] ||
         problem "user scope installs files owned by $ME only: $1"
     if [ ! -f "$ROOT/$2" ]; then
@@ -819,6 +841,18 @@ pre_file() { # live src mode owner group base validator
         [0-7][0-7][0-7][0-7]) ;;
         *) problem "mode must be four octal digits: $1" ;;
     esac
+}
+
+pre_file() { # live src mode owner group base validator
+    case $1$2 in
+        *[!A-Za-z0-9._/@:+-]*) problem "unsupported characters in path: $1"; return 0 ;;
+    esac
+    if [ "$2" != - ]; then
+        pre_staged "$@"
+    else
+        pre_removal "$1" "$6"
+        [ "$6" != - ] || return 0
+    fi
     if [ "$6" != - ]; then
         case $6 in
             *[!0-9a-f]*) problem "base must be >= 12 lowercase hex: $1" ;;
@@ -985,9 +1019,17 @@ binary() {
 }
 
 diff_file() { # live src mode owner group base validator
-    [ -f "$ROOT/$2" ] || { problem "staged file missing: $2"; return 0; }
-    _from=$1 _lines=
-    if [ -e "$1" ]; then
+    _from=$1 _to="$1 (staged)" _new=$ROOT/$2 _lines=
+    if [ "$2" = - ]; then
+        _to=/dev/null _new=/dev/null _osha=-
+        if [ -e "$1" ]; then
+            _osha=$(sha "$1" 2>/dev/null) || { problem "unreadable without root: $1"; return 0; }
+            _lines="$1: removed$NL"
+        fi
+    elif [ ! -f "$_new" ]; then
+        problem "staged file missing: $2"
+        return 0
+    elif [ -e "$1" ]; then
         _osha=$(sha "$1" 2>/dev/null) && _meta=$(meta_changes "$1" "$3" "$4" "$5") ||
             { problem "unreadable without root: $1"; return 0; }
         while read -r _field _was _will; do
@@ -999,18 +1041,18 @@ EOF
         _from=/dev/null _osha=
         _lines="$1: new file, mode $3 $4:$5$NL"
     fi
-    if [ "$(sha "$ROOT/$2")" != "$_osha" ]; then
+    if [ "$(staged_sha "$2")" != "$_osha" ]; then
         case " $SECRET_FILES " in
             *" $1 "*) _lines="$_lines$1: content differs (secret: not shown)$NL" ;;
             *)
-                if binary "$ROOT/$2" || { [ -n "$_osha" ] && binary "$1"; }; then
-                    _lines="${_lines}Binary files $_from and $1 (staged) differ$NL"
+                if binary "$_new" || { [ -n "$_osha" ] && binary "$1"; }; then
+                    _lines="${_lines}Binary files $_from and $_to differ$NL"
                     DIFFER=$((DIFFER + 1))
                     printf '%s' "$_lines"
                     return 0
                 fi
                 if command -v diff >/dev/null 2>&1; then
-                    _out=$(diff -u -L "$_from" -L "$1 (staged)" "$_from" "$ROOT/$2")
+                    _out=$(diff -u -L "$_from" -L "$_to" "$_from" "$_new")
                     [ $? -le 1 ] || { problem "diff failed: $1"; return 0; }
                     _lines="$_lines$_out$NL"
                 else # OpenWrt's BusyBox: diff a read-back copy elsewhere
@@ -1040,7 +1082,7 @@ show_diff() {
     done
     for _u in $DISABLE; do
         _st=$(enablement "$_u")
-        [ "$_st" = disabled ] || echo "$_u: $_st -> disabled"
+        is_disabled "$_st" || echo "$_u: $_st -> disabled"
     done
     each_sysctl diff_sysctl
     [ -z "$PROBLEMS" ] || { err "$PROBLEMS"; return; }
@@ -1049,6 +1091,11 @@ show_diff() {
 }
 
 ver_file() { # live src mode owner group base validator
+    if [ "$2" = - ]; then
+        [ ! -e "$1" ] && [ ! -L "$1" ] || { err "live file exists, expected removed: $1"; return; }
+        FILES_JSON="${FILES_JSON:+$FILES_JSON, }$(js "$1"): null"
+        return 0
+    fi
     [ -f "$1" ] && [ "$(sha "$1")" = "$(sha "$ROOT/$2")" ] && _meta=$(meta_changes "$1" "$3" "$4" "$5") &&
         [ -z "$_meta" ] ||
         { err "live file does not match staged content/mode/owner: $1"; return; }
@@ -1070,7 +1117,7 @@ verify() {
     done
     for _u in $DISABLE; do
         _st=$(enablement "$_u")
-        [ "$_st" = disabled ] || { err "unit $_st, expected disabled: $_u"; return; }
+        is_disabled "$_st" || { err "unit $_st, expected disabled: $_u"; return; }
     done
     each_sysctl ver_sysctl || return
     wait_units || return
@@ -1103,6 +1150,11 @@ save_previous() { # live src mode owner group base validator
 }
 
 install_file() { # live src mode owner group base validator
+    if [ "$2" = - ]; then
+        rm "$1" || { err "cannot remove $1"; return; }
+        echo "removed $1"
+        return 0
+    fi
     put "$ROOT/$2" "$1" "$3" "$4" "$5" || { err "cannot install $1"; return; }
     echo "installed $1 ($3 $4:$5)"
 }
@@ -1119,15 +1171,15 @@ install_all() {
         mkdir -m 755 "$_dir" && chmod 755 "$_dir" || { err "cannot create $_dir"; return; }
         echo "created $_dir"
     done <"$ROOT/previous/created_dirs"
+    for _u in $DISABLE; do
+        _out=$(sctl disable "$_u" 2>&1 </dev/null) || { err "command failed: systemctl disable $_u: $_out"; return; }
+        echo "disabled $_u"
+    done
     each_file install_file || return
     each_sysctl set_sysctl || return
     for _u in $ENABLE; do
         _out=$(sctl enable "$_u" 2>&1 </dev/null) || { err "command failed: systemctl enable $_u: $_out"; return; }
         echo "enabled $_u"
-    done
-    for _u in $DISABLE; do
-        _out=$(sctl disable "$_u" 2>&1 </dev/null) || { err "command failed: systemctl disable $_u: $_out"; return; }
-        echo "disabled $_u"
     done
     _out=$(reload 2>&1) || { err "reload failed: $_out"; return; }
     echo 'ran reload()'
@@ -1296,8 +1348,12 @@ prev_of() { # live -> P_SHA (- when absent) P_MODE P_OWNER P_GROUP P_COPY
 rb_check() { # live src ...
     prev_of "$1" || return
     _cur=-
-    [ ! -f "$1" ] || _cur=$(sha "$1")
-    [ "$_cur" = "$(sha "$ROOT/$2")" ] || [ "$_cur" = "$P_SHA" ] ||
+    if [ -f "$1" ]; then
+        _cur=$(sha "$1")
+    elif [ -e "$1" ] || [ -L "$1" ]; then
+        _cur='not a file'
+    fi
+    [ "$_cur" = "$(staged_sha "$2")" ] || [ "$_cur" = "$P_SHA" ] ||
         err "changed outside this transaction, nothing restored: $1"
 }
 
@@ -1324,6 +1380,20 @@ rb_error() {
 rb_file() { # live src ...; always succeeds, so that each_file goes on
     rb_restore "$@" || { rb_error "$ERR"; RB_KEPT=1; }
     return 0
+}
+
+# Restores the recorded is-enabled state of the units given.
+rb_enablement() { # unit ...
+    for _u in "$@"; do
+        _st=
+        while read -r _unit _state; do
+            [ "$_unit" != "$_u" ] || _st=$_state
+        done <"$ROOT/previous/enablement"
+        [ "$(enablement "$_u")" != "$_st" ] || continue
+        if [ "$_st" = enabled ]; then _verb=enable; else _verb=disable; fi
+        _out=$(sctl "$_verb" "$_u" 2>&1 </dev/null) || { rb_error "command failed: systemctl $_verb $_u: $_out"; continue; }
+        note "${_verb}d $_u"
+    done
 }
 
 rollback() {
@@ -1364,18 +1434,16 @@ EOF
     each_file rb_check || return
     # From here every step runs whatever the others do: a sysctl key that is
     # gone or a failing restart must not keep the files from being restored.
-    # The inverse order of apply: enablement while the unit files are still
-    # there to disable, then sysctl, then the files.
-    while read -r _u _st; do
-        [ -n "$_u" ] && [ "$(enablement "$_u")" != "$_st" ] || continue
-        if [ "$_st" = enabled ]; then _verb=enable; else _verb=disable; fi
-        _out=$(sctl "$_verb" "$_u" 2>&1 </dev/null) || { rb_error "command failed: systemctl $_verb $_u: $_out"; continue; }
-        note "${_verb}d $_u"
-    done <"$ROOT/previous/enablement"
+    # The inverse order of apply: ENABLE while the unit files are still there
+    # to disable, then sysctl, the files, and DISABLE once its files are back.
+    # shellcheck disable=SC2086 # a list of units
+    rb_enablement $ENABLE
     while read -r _key _value; do
         [ -z "$_key" ] || set_sysctl "$_key" "$_value" || rb_error "$ERR"
     done <"$ROOT/previous/sysctl"
     each_file rb_file
+    # shellcheck disable=SC2086
+    rb_enablement $DISABLE
     while IFS= read -r _dir; do
         [ -n "$_dir" ] || continue
         if rmdir "$_dir" 2>/dev/null; then note "removed $_dir"; fi # not empty: something else uses it now

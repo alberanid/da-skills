@@ -12,7 +12,8 @@ SCRIPT='deploy.py'   # or deploy.sh on hosts without Python >= 3.9
 [ ! -e "$T" ] || { echo "FAIL apply.sh: $T exists; stage a new transaction"; exit 1; }
 mkdir -p "$B"
 mkdir -m 700 "$T"
-# The script and the staged files it installs; nothing else from the staging directory.
+# The script and the staged files it installs; nothing else from the staging
+# directory. A file that the change removes has no staged file to list.
 for f in "$SCRIPT" '<staged file>'; do
     cp "$S/$f" "$T/$f"
     chmod 600 "$T/$f"

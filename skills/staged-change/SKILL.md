@@ -50,6 +50,8 @@ and units), and `/home/<user>/.staged-change/transactions` in **user scope**
    or `--extend` instead.
    `FILES` holds each file's mode/owner and the `base`: a sha256 prefix of
    the live file you diffed against. That prefix is the **drift** guard.
+   To delete a live file, give it no staged file: `'src': None` with its
+   `base` (`deploy.sh`: `<live> - - - - <base>`); rollback puts it back.
    Give every file that has a syntax checker a `validate` command with `%s`
    for the path (`sshd -t -f %s`, `visudo -cf %s`): it checks the staged copy
    in `--check` and again before the timer is armed, so a broken file is never

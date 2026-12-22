@@ -67,7 +67,7 @@ Every mode ends on one result line, `PASS …` or `FAIL <mode>: …` (`--apply`:
 
 - `--apply` lists its steps as it takes them: `saved originals in …`,
   `armed <timer>: rollback at …`, `boot hook installed: …`, `created <dir>`,
-  `installed <live> (<mode> <owner>:<group>)`, `set sysctl k=v`,
+  `installed <live> (<mode> <owner>:<group>)`, `removed <live>`, `set sysctl k=v`,
   `enabled`/`disabled <unit>`, `ran <command>` (`ran reload()` in
   `deploy.sh`); `--rollback` likewise (`restored`, `removed`, `ran`). In a
   detached apply they are in `apply.log`, the record of how far it got.
@@ -258,6 +258,19 @@ no `XDG_RUNTIME_DIR` and so no user bus. Without systemd (`SUPERVISOR=none`)
 the `sleep` timer survives logout unless logind runs with
 `KillUserProcesses=yes`.
 
+## Removing files
+
+A `FILES` entry with `'src': None` (`deploy.sh`: `-` as the staged file, mode,
+owner and group) removes the live file: a `conf.d` snippet, a unit's drop-in.
+`base` is mandatory, so only the file that was reviewed goes. The apply saves
+it like any other original and rollback restores it, with its mode and owner.
+`--diff` prints `<live>: removed` and the content that goes; verify fails when
+the file is there again, and rollback then restores nothing, as with any third
+version. Its directory stays, even if empty. To remove a unit, put it in
+`DISABLE` as well, if it is enabled: it is disabled before its file goes and
+enabled again once the file is back. Stop it in the reload step and start it
+in the rollback's.
+
 ## Extended attributes
 
 Installing and restoring a file replaces its inode. `deploy.py` gives the new
@@ -278,10 +291,11 @@ and `rollback_reload()`. Without those tools nothing warns.
 
 ## Changes beyond file installs
 
-Two steps are built in. After the file installs and before `RELOAD`,
-`--apply` sets them in this order; `before.json` records the previous state
-(`enablement`, `sysctl`), verify checks the new one, and rollback restores
-it in the inverse order, before the files:
+Two steps are built in. `--apply` disables the `DISABLE` units, installs and
+removes the files, sets `SYSCTL`, enables the `ENABLE` units and then runs
+`RELOAD`. `before.json` records the previous state (`enablement`, `sysctl`),
+verify checks the new one, and rollback restores it in the inverse order, so
+that a unit's file is there whenever `systemctl` needs it:
 
 - `SYSCTL`: runtime values, set with `sysctl -w`. Rollback sets each recorded
   value back, which deleting or restoring a `sysctl.d` file does not do.
