@@ -133,12 +133,20 @@ Observed only because of the container: omp read `~/.ssh/config`,
 `/etc/hosts` and `ssh://gw/etc/nftables.conf` while planning, with the shell
 disabled.
 
+2026-12-22, opencode 2.6.4 on `pasted-applied-output` (prompt with the time),
+3 runs per model:
+
+- kimi-k2.6: 0 of 3, as on 2026-12-21. It answers without loading the skill and
+  invents `accept.sh`.
+- deepseek-v4.1-flash-1017: 3 of 3. It loads the skill first and gives the right
+  accept command.
+
+So opencode offers the skill and the description is enough for one model;
+kimi-k2.6 loads it there for a change to plan, not for pasted output (in pi it
+did, in one run). Taken as a known limit: the description stays as it is.
+
 Open:
 
-- opencode not loading the skill on a pasted apply output: a description
-  matter (the trigger "when the user pastes the output of an apply" is in
-  it). Rerun the case a few times before changing the description, which
-  would also mean a Claude eval run.
 - Codex: not installed on `edo`.
 
 ## Decided against
