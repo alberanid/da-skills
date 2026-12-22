@@ -686,6 +686,29 @@ class Shared:
             self.assertEqual(code, 1)
             self.assertEqual(out, f'FAIL status: wrong host: {HOST}, expected elsewhere\n')
 
+        def rename_host(self):
+            """Make HOST differ from `uname -n`, as after a hostname change."""
+            self.cfg['host'] = 'before-rename'
+            (self.root / self.variant.TEMPLATE).write_text(self.script_text())
+
+        def test_hostname_change_does_not_block_the_rollback(self):
+            for mode in ('--expire', '--boot', '--rollback'):
+                with self.subTest(mode=mode):
+                    self.root = self.backups / f'app{mode}'
+                    self.cfg['host'] = HOST
+                    self.ok('--apply')
+                    self.rename_host()
+                    if mode == '--boot':
+                        self.fake_reboot()
+                    self.assertIn('PASS rolled back', self.ok(mode))
+                    self.assertEqual(self.live.read_bytes(), b'old\n')
+
+        def test_hostname_change_can_be_accepted(self):
+            self.ok('--apply')
+            self.rename_host()
+            self.ok('--extend')
+            self.ok('--accept')
+
         def test_requires_private_transaction_dir(self):
             self.stage()
             self.root.chmod(0o755)

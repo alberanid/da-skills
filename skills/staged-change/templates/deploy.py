@@ -1040,7 +1040,9 @@ MODES = {'--check': check, '--diff': diff, '--apply': apply, '--apply-detached':
 
 
 def guard(mode):
-    if os.uname().nodename != HOST:
+    # Once applied, the transaction is bound to this host by before.json: a
+    # change of the hostname must not lock out its own rollback.
+    if os.uname().nodename != HOST and not (ROOT / 'before.json').exists():
         raise Fail(f'wrong host: {os.uname().nodename}, expected {HOST}')
     if SCOPE not in ('system', 'user'):
         raise Fail('SCOPE must be system or user')

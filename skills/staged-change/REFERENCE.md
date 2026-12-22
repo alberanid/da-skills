@@ -55,6 +55,11 @@ follower takes an exclusive lock on the transaction directory (`flock`;
 that fires while `--accept` is running waits for it, then finds
 `ACCEPTED.json` and does nothing.
 
+`HOST` is compared with `uname -n` until `before.json` exists. After that the
+transaction belongs to the host it was applied on, so a change of the hostname
+itself (or one that a DHCP lease makes meanwhile) can still be accepted or
+rolled back.
+
 ## Output
 
 Every mode ends on one result line, `PASS …` or `FAIL <mode>: …` (`--apply`:

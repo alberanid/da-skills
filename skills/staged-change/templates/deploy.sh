@@ -1339,7 +1339,10 @@ describe() {
 }
 
 guard() {
-    [ "$(uname -n)" = "$HOST" ] || { err "wrong host: $(uname -n), expected $HOST"; return; }
+    # Once applied, the transaction is bound to this host by before.json: a
+    # change of the hostname must not lock out its own rollback.
+    [ "$(uname -n)" = "$HOST" ] || [ -f "$ROOT/before.json" ] ||
+        { err "wrong host: $(uname -n), expected $HOST"; return; }
     case $SUPERVISOR in
         systemd | none) SUP=$SUPERVISOR ;;
         auto) if [ -d /run/systemd/system ]; then SUP=systemd; else SUP=none; fi ;;
