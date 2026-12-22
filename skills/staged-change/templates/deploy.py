@@ -452,9 +452,9 @@ def arm(seconds, generation):
     return state
 
 
-def dependents():
-    """Transactions applied with AFTER pointing here, oldest first."""
-    path = ROOT / 'dependents'
+def dependents(root=ROOT):
+    """Transactions applied with AFTER pointing to `root`, oldest first."""
+    path = root / 'dependents'
     return path.read_text().splitlines() if path.exists() else []
 
 
@@ -586,8 +586,52 @@ def user_scope_problems():
     return problems
 
 
-def preflight():
+def overlap_problems():
+    """Pending transactions that already changed a file, unit or sysctl key of
+    this one. Each rollback puts back what its own apply found, so out of order
+    the later one would restore the earlier one's version, with no timer left
+    to undo it. The AFTER chain rolls back in order and may share them."""
+    others = {}
+    try:
+        for directory in sorted(Path(BACKUP_BASE).iterdir()):
+            try:
+                record = (directory / 'before.json').read_bytes()
+            except (FileNotFoundError, NotADirectoryError):
+                continue  # never applied
+            if directory != ROOT and not settled(directory):
+                others[directory] = record
+    except FileNotFoundError:
+        return []
+    except PermissionError as exc:
+        if MODE != '--check':
+            return [f'cannot read pending transactions: {exc.filename}']
+        emit(f'not checked without root: pending transactions under {BACKUP_BASE}')
+        return []
+    chain = {str(AFTER)} if AFTER else set()
+    while above := [d for d in others if str(d) not in chain and chain.intersection(dependents(d))]:
+        chain.update(map(str, above))
     problems = []
+    for directory, record in others.items():
+        if str(directory) in chain:
+            continue
+        try:
+            before = json.loads(record)
+            files = {os.path.realpath(live) for live in before['previous']}
+        except (ValueError, KeyError, TypeError):
+            problems.append(f'damaged before.json in pending transaction {directory}')
+            continue
+        # realpath: /lib and /usr/lib may be one directory.
+        taken = [live for live in FILES if os.path.realpath(live) in files]
+        taken += [unit for unit in ENABLE + DISABLE if unit in before.get('enablement', {})]
+        taken += [key for key in SYSCTL if key in before.get('sysctl', {})]
+        if taken:
+            problems.append(f"pending transaction {directory} already changed {', '.join(taken)}: "
+                            'accept it or roll it back first, or chain with AFTER')
+    return problems
+
+
+def preflight():
+    problems = overlap_problems()
     for live, spec in FILES.items():
         path = Path(live)
         base = spec['base']
@@ -1008,9 +1052,9 @@ def rollback():
     say('PASS rolled back; original files restored, invariants match')
 
 
-def settled():
+def settled(root=ROOT):
     """The marker that ended the transaction, or None while it is pending."""
-    return next((m for m in ('ACCEPTED.json', 'ROLLED_BACK.json') if (ROOT / m).exists()), None)
+    return next((m for m in ('ACCEPTED.json', 'ROLLED_BACK.json') if (root / m).exists()), None)
 
 
 def expire():

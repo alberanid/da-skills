@@ -369,6 +369,18 @@ later one rolls it back when its earlier one is still pending at expiry.
 Both variants can be mixed in a chain; the scripts must keep their names,
 `deploy.py` and `deploy.sh`.
 
+Without `AFTER`, two pending transactions must not change the same file, unit
+(`ENABLE`/`DISABLE`) or `SYSCTL` key: each rollback puts back what its own
+apply found, so the later one would restore the earlier one's version after the
+earlier timer has gone. Preflight refuses the second, whichever variant wrote
+the first: `pending transaction <dir> already changed <names>`. Accept the
+first or roll it back, or chain the second with `AFTER`; every transaction
+above it in the chain may share its files. The check compares with the
+unsettled transactions under the same `BACKUP_BASE`: it does not see one in the
+other scope, nor two applies started at the same moment. `--check` without root
+cannot read root's transactions: it says `not checked without root` and goes
+on, and the apply makes the check.
+
 ## Rolling back an accepted change
 
 This is the user's decision. Once they make it: check that the live files still
@@ -388,6 +400,12 @@ until its accepted dependents are rolled back the same way.
   live, probably a manual fix. The script restores nothing. The originals are
   in `previous/`. Decide by hand; a timer that is still armed will try again
   at `rollback_at`, and refuse the same way while the third version is live.
+- **Apply refused, `pending transaction … already changed`**, for a
+  transaction that nobody can accept or roll back (its rollback was refused and
+  the files were resolved by hand), or `damaged before.json` in one: without
+  `ACCEPTED.json` or `ROLLED_BACK.json` it stays pending. Once its files are as
+  the user wants them, stop its timer if one is armed, remove its boot hook
+  ([Reboots](#reboots)) and move its directory out of `BACKUP_BASE`.
 - **Rollback restored the files but invariants differ**: the restart did not
   bring the old behaviour back, for example because of runtime state or a
   dependent service. `ROLLED_BACK.json` names the keys. Diagnose before

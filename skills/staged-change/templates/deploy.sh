@@ -804,9 +804,95 @@ pre_sysctl() { # key value
     sysctl_get "$1" >/dev/null || problem "unknown sysctl key: $1"
 }
 
+# $1 with its directory resolved: /lib and /usr/lib may be one directory.
+canon() {
+    if _cdir=$(cd "$(dirname "$1")" 2>/dev/null && pwd -P); then
+        printf '%s/%s\n' "${_cdir%/}" "$(basename "$1")"
+    else
+        printf '%s\n' "$1"
+    fi
+}
+
+# What pending transaction $1 changed, from section $2 of its before.json
+# (previous, enablement or sysctl), one name per line. deploy.sh has the same
+# in text files; deploy.py indents its JSON by two spaces a level.
+recorded() { # dir section
+    if [ -f "$1/previous/index" ]; then
+        case $2 in previous) _list=$1/previous/index ;; *) _list=$1/previous/$2 ;; esac
+        [ ! -f "$_list" ] || cut -d ' ' -f 1 "$_list"
+    else
+        sed -n "/^  \"$2\": {\$/,/^  }/s/^    \"\([^\"]*\)\": .*/\1/p" "$1/before.json"
+    fi
+}
+
+taken_file() { # live src ...
+    case $_theirs in *"$NL$(canon "$1")$NL"*) _taken=${_taken:+$_taken, }$1 ;; esac
+}
+
+taken_name() { # unit, or sysctl key and value
+    case $_theirs in *"$NL$1$NL"*) _taken=${_taken:+$_taken, }$1 ;; esac
+}
+
+unread() { # path
+    if [ "$MODE" = --check ]; then
+        echo "not checked without root: pending transactions under $BACKUP_BASE"
+    else
+        problem "cannot read pending transactions: $1"
+    fi
+}
+
+# Reports pending transactions that already changed a file, unit or sysctl key
+# of this one. Each rollback puts back what its own apply found, so out of
+# order the later one would restore the earlier one's version, with no timer
+# left to undo it. The AFTER chain rolls back in order and may share them.
+pre_overlap() {
+    _d=$BACKUP_BASE
+    until [ -e "$_d" ]; do _d=$(dirname "$_d"); done
+    if [ ! -x "$_d" ] || { [ "$_d" = "$BACKUP_BASE" ] && [ ! -r "$_d" ]; }; then
+        unread "$_d"
+        return
+    fi
+    _others=
+    for _d in "$BACKUP_BASE"/*; do
+        [ -d "$_d" ] && [ "$_d" != "$ROOT" ] || continue
+        [ -x "$_d" ] || { unread "$_d"; return; }
+        [ ! -f "$_d/before.json" ] || settled "$_d" >/dev/null || _others=$_others$_d$NL
+    done
+    _chain=$AFTER _grown=$AFTER
+    while [ -n "$_grown" ]; do
+        _grown=
+        while IFS= read -r _d; do
+            [ -n "$_d" ] && [ -f "$_d/dependents" ] || continue
+            case $NL$_chain$NL in *"$NL$_d$NL"*) continue ;; esac
+            # -F takes the chain as one pattern per line.
+            if grep -Fxq -- "$_chain" "$_d/dependents"; then _chain=$_chain$NL$_d _grown=1; fi
+        done <<EOF
+$_others
+EOF
+    done
+    while IFS= read -r _d; do
+        [ -n "$_d" ] || continue
+        case $NL$_chain$NL in *"$NL$_d$NL"*) continue ;; esac
+        grep -q '"previous": {' "$_d/before.json" 2>/dev/null ||
+            { problem "damaged before.json in pending transaction $_d"; continue; }
+        _taken=
+        _theirs=$NL$(recorded "$_d" previous | while IFS= read -r _p; do canon "$_p"; done)$NL
+        each_file taken_file
+        _theirs=$NL$(recorded "$_d" enablement)$NL
+        for _u in $ENABLE $DISABLE; do taken_name "$_u"; done
+        _theirs=$NL$(recorded "$_d" sysctl)$NL
+        each_sysctl taken_name
+        [ -z "$_taken" ] || problem "pending transaction $_d already changed $_taken:" \
+            'accept it or roll it back first, or chain with AFTER'
+    done <<EOF
+$_others
+EOF
+}
+
 preflight() {
     PROBLEMS=
     VALIDATED=0
+    pre_overlap
     each_file pre_file
     for _u in $UNITS; do
         unit_active "$_u" || problem "unit not active: $_u"
@@ -1272,9 +1358,9 @@ EOF
     say 'PASS rolled back; original files restored, invariants match'
 }
 
-settled() { # prints the marker that ended the transaction
+settled() { # [dir]; prints the marker that ended the transaction
     for _m in ACCEPTED.json ROLLED_BACK.json; do
-        [ ! -e "$ROOT/$_m" ] || { echo "$_m"; return 0; }
+        [ ! -e "${1:-$ROOT}/$_m" ] || { echo "$_m"; return 0; }
     done
     return 1
 }

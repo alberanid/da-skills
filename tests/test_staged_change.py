@@ -1764,6 +1764,157 @@ class Shared:
             self.cfg['after'] = str(self.root)
             self.fails('--status', 'AFTER must be another transaction directory under')
 
+        # --- overlapping transactions --------------------------------------------
+
+        def stage_other(self, hour, files=(), variant=None, **cfg):
+            """Another transaction, stamped `hour`, that installs `files`
+            ((live, base) pairs) and shares nothing else with this one."""
+            root = self.backups / f'other-20261208T{hour}0000Z'
+            saved = self.cfg, self.variant
+            self.cfg = dict(self.cfg, **{
+                'files': [(str(live), 'app.conf', 0o644, base) for live, base in files],
+                'protected_paths': [], **cfg})
+            self.variant = variant or self.variant
+            try:
+                self.stage(root)
+            finally:
+                self.cfg, self.variant = saved
+            (root / 'app.conf').write_bytes(f'other {hour}\n'.encode())
+            return root
+
+        def refused_at(self, where, mode, *texts):
+            code, out, err = self.run_mode(mode, where=where)
+            self.assertEqual(code, 1, f'{mode}: {out}{err}')
+            for text in texts:
+                self.assertIn(text, out.splitlines()[-1])
+            self.assertFalse((where / 'before.json').exists())
+            return out
+
+        def test_overlap_with_a_pending_transaction_is_refused(self):
+            self.ok('--apply')
+            other = self.stage_other(11, [(self.live, self.sha(self.live))])
+            for mode in ('--check', '--apply'):
+                self.refused_at(other, mode, f'pending transaction {self.root} '
+                                             f'already changed {self.live}: ')
+            self.assertEqual(self.live.read_bytes(), b'new\n')
+            self.assertEqual(self.armed(), [self.root.name + '-rollback'])
+            self.ok('--expire')
+            self.assertEqual(self.live.read_bytes(), b'old\n')
+
+        def test_settled_transactions_do_not_overlap(self):
+            self.ok('--apply')
+            self.ok('--accept')
+            other = self.stage_other(11, [(self.live, self.sha(self.live))])
+            self.ok_at(other, '--apply')
+            self.ok_at(other, '--rollback')
+            third = self.stage_other(12, [(self.live, self.sha(self.live))])
+            self.ok_at(third, '--apply')
+            self.assertEqual(self.live.read_bytes(), b'other 12\n')
+
+        def test_pending_transaction_on_other_files_does_not_overlap(self):
+            self.ok('--apply')
+            other = self.stage_other(11, [(self.etc / 'second.conf', '')])
+            self.ok_at(other, '--apply')
+            self.ok('--expire')
+            self.assertEqual((self.etc / 'second.conf').read_bytes(), b'other 11\n')
+
+        def test_overlap_through_a_linked_directory_is_refused(self):
+            self.ok('--apply')
+            alias = Path(self.tmp.name) / 'alias'  # as /lib is /usr/lib
+            alias.symlink_to(self.etc)
+            live = alias / 'app.conf'
+            other = self.stage_other(11, [(live, self.sha(live))])
+            self.refused_at(other, '--apply', f'{self.root} already changed {live}: ')
+
+        def test_overlap_of_units_and_sysctls_is_refused(self):
+            self.with_steps()
+            self.ok('--apply')
+            other = self.stage_other(11, enable=['old.service'], disable=[],
+                                     sysctl={'vm.swappiness': '20'})
+            self.refused_at(other, '--apply',
+                            f'{self.root} already changed old.service, vm.swappiness: ')
+            self.assertEqual(self.kernel('vm.swappiness'), ['10'])
+
+        def test_chain_on_the_same_file_expires_in_either_order(self):
+            for first_expires in (True, False):
+                with self.subTest(first_expires=first_expires):
+                    if self.root.exists():
+                        shutil.rmtree(self.backups)
+                    self.ok('--apply')
+                    chained = self.stage_other(11, [(self.live, self.sha(self.live))],
+                                               after=str(self.root))
+                    self.ok_at(chained, '--apply')
+                    if not first_expires:
+                        self.ok_at(chained, '--expire')
+                        self.assertEqual(self.live.read_bytes(), b'new\n')
+                    self.ok('--expire')
+                    self.assertEqual(self.live.read_bytes(), b'old\n')
+                    self.assertEqual(self.armed(), [])
+
+        def test_chain_may_share_a_file_with_its_whole_ancestry(self):
+            self.ok('--apply')
+            middle = self.stage_other(11, [(self.etc / 'second.conf', '')], after=str(self.root))
+            self.ok_at(middle, '--apply')
+            # A sibling of `middle`, not above it in the chain, is still refused.
+            sibling = self.stage_other(12, [(self.etc / 'second.conf',
+                                             self.sha(self.etc / 'second.conf'))],
+                                       after=str(self.root))
+            self.refused_at(sibling, '--apply', f'pending transaction {middle} already changed')
+            last = self.stage_other(13, [(self.live, self.sha(self.live))], after=str(middle))
+            self.ok_at(last, '--apply')
+            self.assertEqual(self.live.read_bytes(), b'other 13\n')
+            self.ok('--expire')
+            self.assertEqual(self.live.read_bytes(), b'old\n')
+            self.assertFalse((self.etc / 'second.conf').exists())
+
+        def test_overlap_is_seen_across_variants(self):
+            peer = ShVariant() if self.variant.TEMPLATE == 'deploy.py' else PythonVariant()
+            if peer.TEMPLATE == 'deploy.sh' and not shutil.which('dash'):
+                self.skipTest('dash not installed')
+            self.with_steps()
+            first = self.stage_other(11, [(self.live, self.sha(self.live))], variant=peer,
+                                     protected_paths=[str(self.protected)])
+            own, self.variant = self.variant, peer
+            try:
+                self.ok_at(first, '--apply')
+            finally:
+                self.variant = own
+            other = self.stage_other(12, [(self.live, self.sha(self.live))])
+            self.refused_at(other, '--apply', f'{first} already changed {self.live}, '
+                                              'new.timer, old.service, vm.swappiness, '
+                                              'net.ipv4.ip_local_port_range: ')
+            # A path the first only protects is not one it changed.
+            free = self.stage_other(13, [(self.protected, self.sha(self.protected))],
+                                    enable=[], disable=[], sysctl={})
+            self.ok_at(free, '--apply')
+
+        def test_unreadable_record_of_another_transaction_refuses(self):
+            other = self.backups / 'broken-20261208T090000Z'
+            other.mkdir(parents=True, mode=0o700)
+            (other / 'before.json').write_text('')
+            self.fails('--apply', f'damaged before.json in pending transaction {other}')
+            (other / 'ROLLED_BACK.json').write_text('{}')
+            self.ok('--apply')
+
+        def test_check_without_root_says_what_it_could_not_read(self):
+            if os.geteuid() == 0:
+                self.skipTest('running as root')
+            staging = Path(self.tmp.name) / 'home' / 'app-stage'
+            self.stage(staging)
+            closed = Path(self.tmp.name) / 'closed'
+            for base in (closed, closed / 'transactions'):  # /root itself, or the base in it
+                self.cfg['backup_base'] = str(base)
+                self.stage(staging)
+                closed.mkdir(exist_ok=True)
+                closed.chmod(0)
+                try:
+                    code, out, _ = self.run_mode('--check', where=staging)
+                finally:
+                    closed.chmod(0o700)
+                self.assertEqual(code, 0, out)
+                self.assertTrue(out.startswith('not checked without root: pending transactions '
+                                               f'under {base}\n'), out)
+
         def test_sleep_timer_is_cancelled_by_accept(self):
             if not self.variant.SUPPORTS_SLEEP_TIMER:
                 self.skipTest('variant needs systemd')
