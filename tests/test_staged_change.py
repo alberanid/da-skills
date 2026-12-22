@@ -13,6 +13,7 @@ import hashlib
 import json
 import os
 import pwd
+import re
 import shlex
 import shutil
 import signal
@@ -592,6 +593,55 @@ class Shared:
 
         def test_verify_before_apply_refuses(self):
             self.fails('--verify', 'before.json missing')
+
+        # --- the lock without flock -------------------------------------------------
+
+        def apply_and_read_lock(self):
+            """Apply; return what the .lock directory's pid file held meanwhile."""
+            if not isinstance(self.variant, BusyBoxVariant):
+                self.skipTest('this variant has flock')
+            seen = self.state / 'lock-pid'
+            self.cfg['reload'] = [['cp', str(self.root / '.lock' / 'pid'), str(seen)]]
+            self.ok('--apply')
+            self.assertFalse((self.root / '.lock').exists())
+            return seen.read_text()
+
+        def hold_lock(self, content):
+            (self.root / '.lock').mkdir()
+            if content is not None:
+                (self.root / '.lock' / 'pid').write_text(content)
+
+        def rollback_within(self, seconds):
+            script = self.root / self.variant.TEMPLATE
+            return subprocess.run(self.variant.command(script, '--rollback'), env=self.env(),
+                                  capture_output=True, text=True, timeout=seconds, check=False)
+
+        def test_lock_from_before_a_reboot_is_taken_over(self):
+            held = self.apply_and_read_lock()
+            boot = Path('/proc/sys/kernel/random/boot_id').read_text().strip()
+            # Its PID now belongs to another process: this one.
+            stale = re.sub(r'^\d+', str(os.getpid()), held).replace(boot, 'f' * len(boot))
+            self.hold_lock(stale)
+            self.assertEqual(self.rollback_within(20).returncode, 0)
+            self.assertEqual(self.live.read_bytes(), b'old\n')
+            self.assertFalse((self.root / '.lock').exists())
+
+        def test_lock_whose_holder_was_never_written_is_taken_over(self):
+            for content in (None, ''):  # a crash right after the mkdir
+                with self.subTest(content=content):
+                    if self.root.exists():
+                        shutil.rmtree(self.backups)
+                    self.apply_and_read_lock()
+                    self.hold_lock(content)
+                    self.assertEqual(self.rollback_within(30).returncode, 0)
+                    self.assertEqual(self.live.read_bytes(), b'old\n')
+
+        def test_lock_of_a_live_holder_is_respected(self):
+            held = self.apply_and_read_lock()
+            self.hold_lock(re.sub(r'^\d+', str(os.getpid()), held))
+            with self.assertRaises(subprocess.TimeoutExpired):
+                self.rollback_within(8)
+            self.assertEqual(self.live.read_bytes(), b'new\n')
 
         # --- removing files --------------------------------------------------------
 

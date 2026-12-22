@@ -52,7 +52,8 @@ stop or fired while `--extend` held the lock, does nothing.
 
 Every mode except `--check`, `--diff`, `--status` and the `--apply-detached`
 follower takes an exclusive lock on the transaction directory (`flock`;
-`deploy.sh` falls back to a `.lock` directory holding the PID). So a timer
+`deploy.sh` falls back to a `.lock` directory holding the PID and the boot id,
+and takes over one whose holder died or is of an earlier boot). So a timer
 that fires while `--accept` is running waits for it, then finds
 `ACCEPTED.json` and does nothing.
 

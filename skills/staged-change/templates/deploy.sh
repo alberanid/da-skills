@@ -706,20 +706,26 @@ lock() {
 }
 
 # The lock without flock: a .lock directory in transaction directory $1,
-# holding the PID; one left by a holder that died is taken over.
+# holding the PID and the boot id. One left by a holder that died is taken
+# over: its PID is gone, or is of an earlier boot and may be another process's
+# now, or was never written (a crash; a live holder writes it at once).
 mklock() {
-    _try=0
+    _try=0 _blank=0
     until mkdir "$1/.lock" 2>/dev/null; do
-        _holder=$(cat "$1/.lock/pid" 2>/dev/null)
-        if [ -n "$_holder" ] && ! kill -0 "$_holder" 2>/dev/null; then
+        _holder='' _hboot=''
+        { read -r _holder _hboot <"$1/.lock/pid"; } 2>/dev/null
+        if [ -n "$_holder" ]; then _blank=0; else _blank=$((_blank + 1)); fi
+        if [ "$_blank" -gt 5 ] || { [ -n "$_holder" ] &&
+            { [ "$_hboot" != "$(boot_id)" ] || ! kill -0 "$_holder" 2>/dev/null; }; }; then
             rm -rf "$1/.lock"
+            _blank=0
             continue
         fi
         _try=$((_try + 1))
         [ "$_try" -le 900 ] || { err "lock held: $1/.lock"; return; }
         sleep 1
     done
-    echo $$ >"$1/.lock/pid"
+    echo "$$ $(boot_id)" >"$1/.lock/pid"
 }
 
 # Runs a mode of another transaction's script, its output passed through;
