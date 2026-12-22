@@ -1674,6 +1674,19 @@ class Shared:
             self.assertEqual(self.armed(), [])
             self.assertEqual(self.ok('--rollback').splitlines()[-1], 'PASS already rolled back')
 
+        def test_chain_unclean_dependent_does_not_keep_the_first_live(self):
+            self.ok('--apply')
+            root2, second = self.stage_dependent()
+            self.ok_at(root2, '--apply')
+            # The dependent's files come back, but its invariants differ.
+            (self.state / 'start-ssh.service').write_text('99999\n')
+            out = self.fails('--expire', f'dependent rolled back with errors: {root2}')
+            self.assertIn('FAIL rollback: files restored, but invariants differ', out)
+            self.assertFalse(second.exists())
+            self.assertEqual(self.live.read_bytes(), b'old\n')
+            self.assertTrue((self.root / 'ROLLED_BACK.json').exists())
+            self.assertEqual(self.armed(), [])
+
         def test_chain_accept_of_dependent_accepts_first(self):
             self.ok('--apply')
             root2, _ = self.stage_dependent()

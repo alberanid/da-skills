@@ -947,10 +947,14 @@ def rollback():
         say('PASS already rolled back')
         return
     before = load('before.json')
+    errors = []
     # Dependents first, newest first, while this timer still covers the change.
+    # One whose files are back is out of the way even if its rollback failed.
     for dependent in reversed(dependents()):
         if (Path(dependent) / 'before.json').exists() and not run_tx(dependent, '--rollback'):
-            raise Fail('dependent not rolled back, nothing restored here: ' + dependent)
+            if not (Path(dependent) / 'ROLLED_BACK.json').exists():
+                raise Fail('dependent not rolled back, nothing restored here: ' + dependent)
+            errors.append('dependent rolled back with errors: ' + dependent)
     # The timer stays armed until the files are back: should this rollback die
     # or fail, the timer runs it again. They cannot race: a timer that fires
     # meanwhile waits for the lock, then finds ROLLED_BACK.json.
@@ -963,8 +967,6 @@ def rollback():
             raise Fail('changed outside this transaction, nothing restored: ' + live)
     # From here every step runs whatever the others do: a sysctl key that is
     # gone or a failing restart must not keep the files from being restored.
-    errors = []
-
     def attempt(step, *args):
         try:
             step(*args)

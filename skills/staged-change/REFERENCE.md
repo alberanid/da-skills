@@ -355,7 +355,7 @@ apply has already rolled back, and the second must not run on top of it.
 | Action | Effect on the chain |
 |---|---|
 | `--apply` of the later one | refused unless the earlier one is applied and not rolled back; records itself in the earlier one's `dependents` under its lock |
-| `--rollback`, expiry or boot rollback of the earlier one | rolls back each pending dependent first, newest first, while its own timer still holds; an accepted dependent refuses it before anything is restored |
+| `--rollback`, expiry or boot rollback of the earlier one | rolls back each pending dependent first, newest first, while its own timer still holds; a dependent whose files cannot come back (accepted, or changed since) refuses it before anything is restored here; one whose files are back but with errors does not, and is named in this one's `errors` |
 | `--accept` of the later one | accepts the earlier one first; refused while the earlier one is not accepted |
 | `--extend` of the later one | extends the earlier one first, so it does not expire under the later one |
 | `--status` | `after` and `dependents` |

@@ -1210,14 +1210,19 @@ rollback() {
         return 0
     fi
     [ -f "$ROOT/before.json" ] || { err 'before.json missing: this transaction was never applied'; return; }
+    RB_ERRORS='' RB_JSON='' RB_KEPT=''
     # Dependents first, newest first, while this timer still covers the change.
+    # One whose files are back is out of the way even if its rollback failed.
     _deps=
     if [ -f "$ROOT/dependents" ]; then
         while IFS= read -r _d; do _deps=$_d$NL$_deps; done <"$ROOT/dependents"
     fi
     while IFS= read -r _d; do
-        [ -z "$_d" ] || [ ! -f "$_d/before.json" ] || run_tx "$_d" --rollback ||
+        [ -n "$_d" ] && [ -f "$_d/before.json" ] || continue
+        run_tx "$_d" --rollback && continue
+        [ -e "$_d/ROLLED_BACK.json" ] ||
             { err "dependent not rolled back, nothing restored here: $_d"; return; }
+        rb_error "dependent rolled back with errors: $_d"
     done <<EOF
 $_deps
 EOF
@@ -1229,7 +1234,6 @@ EOF
     each_file rb_check || return
     # From here every step runs whatever the others do: a sysctl key that is
     # gone or a failing restart must not keep the files from being restored.
-    RB_ERRORS='' RB_JSON='' RB_KEPT=''
     # The inverse order of apply: enablement while the unit files are still
     # there to disable, then sysctl, then the files.
     while read -r _u _st; do
