@@ -60,6 +60,7 @@ SCOPE = 'system'
 BACKUP_BASE = Path('/root/.staged-change/transactions')
 REQUIRE_ROOT = True        # system scope; user scope refuses root
 ROLLBACK_AFTER = 600       # seconds until the automatic rollback
+PROBE_WAIT = 30            # seconds probes() may take to answer as before after a reload
 # Result lines of the changing modes go to syslog through `logger`, tagged
 # staged-change: `journalctl -t staged-change` lists every transaction's steps.
 SYSLOG = True
@@ -400,7 +401,26 @@ def boot_id():
 
 
 def invariant_changes(before):
-    """Changed invariant keys. Unit start times only compare within one boot."""
+    """Changed invariant keys. A service may need a moment after its reload:
+    while nothing but probes() differs, or it raises, retry for PROBE_WAIT
+    seconds. A changed path or start time does not come back."""
+    deadline = time.monotonic() + PROBE_WAIT
+    while True:
+        try:
+            diff = compare_invariants(before)
+            if not all(key.startswith('probes') for key in diff):
+                return diff
+        except Exception:  # noqa: BLE001 - a probe that fails is a late one too
+            if time.monotonic() >= deadline:
+                raise
+        else:
+            if not diff or time.monotonic() >= deadline:
+                return diff
+        time.sleep(1)
+
+
+def compare_invariants(before):
+    """Changed invariant keys now. Unit start times only compare within one boot."""
     old, new = before['invariants'], invariants()
     if before.get('boot_id') != boot_id():
         old, new = dict(old, unit_starts={}), dict(new, unit_starts={})

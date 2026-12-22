@@ -92,6 +92,19 @@ as they happen), nor do the dependents they roll back, nor does a failed
 the earlier transactions that a chained `--extend` runs: the last one, the
 chain's handle, gives them. Plain ASCII, no colour or terminal control.
 
+## Probes
+
+`probes()` is compared after the reload of an apply and of a rollback, and by
+`--verify` and `--accept`. A service that has just restarted may not answer
+yet, so while only probes differ (or, in `deploy.py`, `probes()` raises) the
+comparison is repeated every second for `PROBE_WAIT` seconds (30 by default; 0
+compares once). A changed protected path or unit start time fails at once. A
+probe that never comes back therefore delays the rollback of a failed apply by
+that long, and the end of the rollback too if it is still wrong there. Give
+the commands in `probes()` a short timeout of their own. `check_target()` runs
+once, after the probes agree: use `wait_for()` in `deploy.py`, or a loop in
+`deploy.sh`, for what needs time there.
+
 ## Syslog and alerts
 
 With `SYSLOG` on (the default), every mode that takes the lock sends each of

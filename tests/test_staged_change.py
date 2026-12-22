@@ -188,6 +188,7 @@ class PythonVariant(Variant):
             f"BACKUP_BASE = Path({cfg['backup_base']!r})",
             f"REQUIRE_ROOT = {cfg['require_root']!r}",
             f"ROLLBACK_AFTER = {cfg['rollback_after']!r}",
+            f"PROBE_WAIT = {cfg['probe_wait']!r}",
             f"SYSLOG = {cfg['syslog']!r}",
             f"ON_EXPIRY = {cfg['on_expiry']!r}",
             f"ON_BOOT = {cfg['on_boot']!r}",
@@ -242,6 +243,7 @@ class ShVariant(Variant):
             f"BACKUP_BASE={q(cfg['backup_base'])}",
             f"REQUIRE_ROOT={1 if cfg['require_root'] else 0}",
             f"ROLLBACK_AFTER={cfg['rollback_after']}",
+            f"PROBE_WAIT={cfg['probe_wait']}",
             f"SYSLOG={1 if cfg['syslog'] else 0}",
             f"ON_EXPIRY={q(cfg['on_expiry'])}",
             f"ON_BOOT={q(cfg['on_boot'])}",
@@ -323,7 +325,7 @@ class Shared:
                 'host': HOST, 'scope': 'system', 'owner': OWNER, 'group': GROUP,
                 'backup_base': str(self.backups), 'require_root': False,
                 'rollback_after': 600, 'stage_out': None, 'on_expiry': 'rollback', 'syslog': True,
-                'secret_files': [],
+                'secret_files': [], 'probe_wait': 0,
                 'on_boot': 'rollback', 'boot_unit_dir': str(base / 'units'),
                 'init_dir': str(base / 'init'),
                 'files': [(str(self.live), 'app.conf', 0o644, self.sha(self.live)[:16]),
@@ -545,6 +547,38 @@ class Shared:
             self.ok('--apply')
             probe.write_text('10.0.0.2\n')
             self.fails('--verify', 'invariants changed: probes.answer')
+
+        def test_probe_that_recovers_after_the_reload_passes(self):
+            self.cfg['probe_wait'] = 20
+            for name, breaks in (('wrong', 'echo starting >"$1"'), ('failing', 'rm "$1"')):
+                with self.subTest(name):
+                    if self.root.exists():
+                        shutil.rmtree(self.backups)
+                    probe = self.with_probe()
+                    self.cfg['reload'] = [['sh', '-c', breaks + '; (sleep 2; echo 10.0.0.1 >"$1") '
+                                           '>/dev/null 2>&1 &', 'reload', str(probe)]]
+                    self.ok('--apply')
+                    self.assertEqual(self.live.read_bytes(), b'new\n')
+                    self.assertIn('invariants match', self.ok('--rollback'))
+
+        def test_probe_that_stays_changed_fails_after_the_wait(self):
+            probe = self.with_probe()
+            self.cfg['probe_wait'] = 3
+            self.ok('--apply')
+            probe.write_text('10.0.0.2\n')
+            start = time.monotonic()
+            self.fails('--verify', 'invariants changed: probes.answer')
+            self.assertGreaterEqual(time.monotonic() - start, 2)
+
+        def test_changed_path_does_not_wait_for_the_probes(self):
+            probe = self.with_probe()
+            self.cfg['probe_wait'] = 60
+            self.ok('--apply')
+            probe.write_text('10.0.0.2\n')
+            self.protected.write_bytes(b'changed\n')
+            start = time.monotonic()
+            self.fails('--verify', f'invariants changed: paths.{self.protected}, probes.answer')
+            self.assertLess(time.monotonic() - start, 30)
 
         def test_verify_before_apply_refuses(self):
             self.fails('--verify', 'before.json missing')

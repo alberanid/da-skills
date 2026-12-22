@@ -50,6 +50,7 @@ SCOPE=system
 BACKUP_BASE=/root/.staged-change/transactions
 REQUIRE_ROOT=1               # system scope; user scope refuses root
 ROLLBACK_AFTER=600           # seconds until the automatic rollback
+PROBE_WAIT=30                # seconds probes() may take to answer as before after a reload
 # Result lines of the changing modes go to syslog through `logger`, tagged
 # staged-change: `logread -e staged-change`, `journalctl -t staged-change`.
 SYSLOG=1
@@ -494,8 +495,27 @@ changed() {
     printf '%s' "$_keys"
 }
 
-# Changed invariant keys. Unit start times only compare within one boot.
+# Seconds since boot: unlike date, it does not jump when NTP sets the clock.
+uptime_s() {
+    read -r _up _ </proc/uptime && echo "${_up%%.*}"
+}
+
+# Changed invariant keys. A service may need a moment after its reload: while
+# nothing but probes() differs, retry for PROBE_WAIT seconds. A changed path or
+# start time does not come back.
 invariant_changes() {
+    _until=$(($(uptime_s) + PROBE_WAIT))
+    while :; do
+        _diff=$(compare_invariants)
+        case ", $_diff" in ', ' | *', paths.'* | *', unit_starts.'*) break ;; esac
+        [ "$(uptime_s)" -lt "$_until" ] || break
+        sleep 1
+    done
+    printf '%s' "$_diff"
+}
+
+# Changed invariant keys now. Unit start times only compare within one boot.
+compare_invariants() {
     invariants >"$ROOT/invariants.after"
     if [ "$(cat "$ROOT/boot_id" 2>/dev/null)" = "$(boot_id)" ]; then
         changed "$ROOT/invariants.before" "$ROOT/invariants.after"
