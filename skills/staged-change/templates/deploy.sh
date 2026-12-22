@@ -28,7 +28,9 @@
 #   --accept    verify, mark accepted, cancel the timed rollback
 #   --rollback  restore the originals; refused once accepted
 #   --status    read-only: markers, timer state, rollback time, detached apply
-#   --expire    run by the timer: ON_EXPIRY decides between rollback and accept
+#   --expire [GENERATION]
+#               run by the timer: ON_EXPIRY decides between rollback and accept;
+#               does nothing when --extend has replaced that timer
 #   --boot      run at boot while the change is pending: ON_BOOT decides
 #
 # Every mode ends on one PASS or FAIL line (--apply: Applied); FAIL exits 1.
@@ -597,7 +599,7 @@ arm() { # seconds generation; records the timer in timer.id and timer.json
     if [ "$SUP" = systemd ]; then
         # AccuracySec: systemd may otherwise fire up to a minute after rollback_at.
         _out=$(srun --unit="$_unit" --on-active="${1}s" --timer-property=AccuracySec=1s \
-            /bin/sh "$SCRIPT" --expire 2>&1) || { err "command failed: systemd-run: $_out"; return; }
+            /bin/sh "$SCRIPT" --expire "$2" 2>&1) || { err "command failed: systemd-run: $_out"; return; }
     else
         # SIGHUP stays ignored across exec, so the timer outlives the session
         # (nohup is missing from some BusyBox builds). fd 9 (the flock) is
@@ -605,8 +607,8 @@ arm() { # seconds generation; records the timer in timer.id and timer.json
         # background so that disarm()'s TERM, which interrupts wait, also
         # stops it; a foreground sleep would outlive its shell.
         # shellcheck disable=SC2016 # expanded by the timer's own shell
-        sh -c 'trap "" HUP; sleep "$1" & s=$!; trap "kill $s 2>/dev/null; exit 143" TERM; wait "$s"; exec sh "$2" --expire' rollback-timer \
-            "$1" "$SCRIPT" </dev/null >>"$ROOT/rollback.log" 2>&1 9<&- &
+        sh -c 'trap "" HUP; sleep "$1" & s=$!; trap "kill $s 2>/dev/null; exit 143" TERM; wait "$s"; exec sh "$2" --expire "$3"' rollback-timer \
+            "$1" "$SCRIPT" "$2" </dev/null >>"$ROOT/rollback.log" 2>&1 9<&- &
         _unit=$!
     fi
     _at=$(iso $((_armed + $1))) && printf '%s %s %s\n' "$_unit" "$2" "$_at" >"$ROOT/timer.id.tmp" &&
@@ -1309,13 +1311,16 @@ extend() {
     [ ! -e "$ROOT/ACCEPTED.json" ] || { err 'accepted: no rollback to extend'; return; }
     [ ! -e "$ROOT/ROLLED_BACK.json" ] || { err 'already rolled back: stage a new transaction'; return; }
     timer_rec
-    _old=$TIMER_ID _old_at=$TIMER_AT
+    _old=$TIMER_ID
     timer_active "$_old" || { err 'no armed rollback timer: it fired or was cancelled'; return; }
     # The new timer goes in before the old one is stopped: no unarmed gap.
-    # Should the old one fire meanwhile, its rollback waits for this lock.
+    # Should the old one fire meanwhile, it waits for this lock and then finds
+    # its generation replaced.
     arm "$_secs" $((TIMER_GEN + 1)) || return
-    disarm "$_old" ||
-        { err "previous timer still active: $_old still rolls back at ${_old_at:-its original time}"; return; }
+    if ! disarm "$_old"; then
+        [ "$SUP" != systemd ] || _old=$_old.timer
+        note "warning: previous timer still active, it will do nothing: $_old"
+    fi
     # In a chain, the last transaction gives them.
     [ -n "${STAGED_CHANGE_CHAINED:-}" ] || pending_steps
     timer_rec
@@ -1478,6 +1483,11 @@ settled() { # [dir]; prints the marker that ended the transaction
 }
 
 expire() {
+    timer_rec
+    if [ "${ARG:-$TIMER_GEN}" != "$TIMER_GEN" ]; then
+        say 'PASS expired: nothing to do, a later timer replaced this one'
+        return 0
+    fi
     if _s=$(settled); then
         boot_remove || return
         say "PASS expired: nothing to do, $_s exists"
@@ -1636,7 +1646,7 @@ guard() {
 }
 
 case $MODE:$# in
-    --check:1 | --apply:1 | --verify:1 | --accept:1 | --rollback:1 | --status:1 | --expire:1 | --boot:1 | --extend:[12]) FN=${MODE#--} ;;
+    --check:1 | --apply:1 | --verify:1 | --accept:1 | --rollback:1 | --status:1 | --boot:1 | --extend:[12] | --expire:[12]) FN=${MODE#--} ;;
     --diff:1) FN=show_diff ;;
     --apply-detached:1) FN=apply_detached ;;
     *)

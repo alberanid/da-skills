@@ -46,8 +46,9 @@ from now. It arms generation N+1 (`<name>-<stamp>-rollback-<N>`, or a new
 `sleep` process) and only then stops the old timer, so the change is never
 unprotected. It refuses after acceptance or rollback, and when no timer is
 armed (one that already fired cannot be revived: stage a new transaction). If
-the old timer will not stop, it fails and names the old rollback time, which
-still holds.
+the old timer will not stop, a `warning:` line names it. Each timer runs
+`--expire <generation>`: one that `--extend` has replaced, whether it would not
+stop or fired while `--extend` held the lock, does nothing.
 
 Every mode except `--check`, `--diff`, `--status` and the `--apply-detached`
 follower takes an exclusive lock on the transaction directory (`flock`;

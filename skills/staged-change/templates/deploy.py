@@ -24,7 +24,9 @@ POSIX sh variant with the same modes, files and output lines.
   --accept    verify, mark accepted, cancel the timed rollback
   --rollback  restore the originals; refused once accepted
   --status    read-only: markers, timer state, rollback time, detached apply
-  --expire    run by the timer: ON_EXPIRY decides between rollback and accept
+  --expire [GENERATION]
+              run by the timer: ON_EXPIRY decides between rollback and accept;
+              does nothing when --extend has replaced that timer
   --boot      run at boot while the change is pending: ON_BOOT decides
 
 Every mode ends on one PASS or FAIL line (--apply: Applied); FAIL exits 1.
@@ -517,11 +519,12 @@ def timer_active(unit=None):
 
 
 def arm(seconds, generation):
-    """Arm a timer that runs --rollback after `seconds`; record it in timer.json."""
+    """Arm a timer that runs --expire after `seconds`; record it in timer.json."""
     unit = TIMER if generation == 0 else f'{TIMER}-{generation}'
     # AccuracySec: systemd may otherwise fire up to a minute after rollback_at.
     run('systemd-run', *MANAGER, '--unit=' + unit, f'--on-active={seconds}s',
-        '--timer-property=AccuracySec=1s', sys.executable, str(ROOT / SCRIPT), '--expire')
+        '--timer-property=AccuracySec=1s', sys.executable, str(ROOT / SCRIPT), '--expire',
+        str(generation))
     state = {'timer': unit, 'generation': generation, 'seconds': seconds,
              'armed_at': now(), 'rollback_at': now(seconds)}
     save('timer.json', state)
@@ -1026,12 +1029,12 @@ def extend(seconds=None):
     if not timer_active(old['timer']):
         raise Fail('no armed rollback timer: it fired or was cancelled')
     # The new timer goes in before the old one is stopped: no unarmed gap.
-    # Should the old one fire meanwhile, its rollback waits for this lock.
+    # Should the old one fire meanwhile, it waits for this lock and then finds
+    # its generation replaced.
     new = arm(int(seconds), old['generation'] + 1)
     systemctl('stop', old['timer'] + '.timer')
     if timer_active(old['timer']):
-        raise Fail(f"previous timer still active: {old['timer']}.timer still rolls back "
-                   f"at {old.get('rollback_at', 'its original time')}")
+        emit(f"warning: previous timer still active, it will do nothing: {old['timer']}.timer")
     if not os.environ.get('STAGED_CHANGE_CHAINED'):  # the last in the chain gives them
         pending_steps()
     say(f"PASS extended: automatic rollback at {new['rollback_at']} unless accepted "
@@ -1172,7 +1175,10 @@ def settled(root=ROOT):
     return next((m for m in ('ACCEPTED.json', 'ROLLED_BACK.json') if (root / m).exists()), None)
 
 
-def expire():
+def expire(generation=None):
+    if generation not in (None, str(timer_state()['generation'])):
+        say('PASS expired: nothing to do, a later timer replaced this one')
+        return
     if settled():
         boot_remove()
         say(f'PASS expired: nothing to do, {settled()} exists')
@@ -1295,7 +1301,8 @@ def guard(mode):
 
 def main(argv):
     global MODE  # noqa: PLW0603 - say() names the mode in syslog
-    if len(argv) < 2 or argv[1] not in MODES or len(argv) > (3 if argv[1] == '--extend' else 2):
+    if len(argv) < 2 or argv[1] not in MODES or \
+            len(argv) > (3 if argv[1] in ('--extend', '--expire') else 2):
         print(__doc__, file=sys.stderr)
         return 2
     MODE = argv[1]

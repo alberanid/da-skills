@@ -441,7 +441,7 @@ class Shared:
             arm = [c for c in self.calls() if c.startswith('systemd-run ')]
             self.assertEqual(len(arm), 1)
             self.assertIn('--on-active=600s --timer-property=AccuracySec=1s ', arm[0])
-            self.assertTrue(arm[0].endswith(' --expire'))
+            self.assertTrue(arm[0].endswith(' --expire 0'))
 
         def test_applied_line_names_the_timer_unit(self):
             name = self.root.name + '-rollback'
@@ -863,12 +863,36 @@ class Shared:
             self.assertEqual(self.armed(), [self.root.name + '-rollback'])
             self.assertEqual(self.marker('timer.json')['generation'], 0)
 
+        def fire(self, generation):
+            """Run what the timer of that generation was armed with."""
+            command = [c for c in self.calls() if c.startswith('systemd-run ')
+                       and ' --expire' in c][generation].split()
+            mode = command.index('--expire')
+            return self.run_mode('--expire', *command[mode + 1:])
+
+        def test_timer_replaced_by_extend_does_nothing(self):
+            # It fired while --extend held the lock, and gets it afterwards.
+            self.ok('--apply')
+            self.ok('--extend', '900')
+            code, out, err = self.fire(0)
+            self.assertEqual((code, out), (0, 'PASS expired: nothing to do, a later timer '
+                                              'replaced this one\n'), err)
+            self.assertEqual(self.live.read_bytes(), b'new\n')
+            self.assertTrue(self.status()['boot_hook'])
+            self.assertEqual(self.armed(), [self.root.name + '-rollback-1'])
+            code, out, err = self.fire(1)
+            self.assertIn('PASS rolled back', out, err)
+            self.assertEqual(self.live.read_bytes(), b'old\n')
+
         def test_old_timer_that_will_not_stop_is_reported(self):
             self.ok('--apply')
             unit = self.root.name + '-rollback'
             (self.state / f'stuck-{unit}').touch()
-            self.fails('--extend', f'previous timer still active: {unit}', '900')
+            self.assertIn('warning: previous timer still active, it will do nothing: '
+                          f'{unit}.timer\n', self.ok('--extend', '900'))
             self.assertEqual(self.armed(), [unit, unit + '-1'])
+            self.fire(0)
+            self.assertEqual(self.live.read_bytes(), b'new\n')
 
         # --- rollback ------------------------------------------------------------
 
