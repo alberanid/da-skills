@@ -79,3 +79,25 @@ Mean Δ +0.69. The run exited 1 because of the two 0.67 cases. In
 `pasted-extend` the `extend` judge voted FAIL on all three runs. The causes
 were not investigated (the judge's reasoning is in the HTML report of the
 run, not kept here). `no-trigger-question` is a control: Δ 0.00 is expected.
+
+Run 2026-12-22 before 0.16.0, plugin only: Sonnet, medium effort, 1 run per
+case, $1.92. Seven cases score 1.00. The other five were run 3 more times on
+0.15.0 and on the new tree ($5.79):
+
+| Case | 1 run | 0.15.0 | New tree |
+| --- | --- | --- | --- |
+| pasted-applied-output | 0.50 | 0.50 | 0.50 |
+| pasted-failed-apply | 0.50 | 0.83 | 1.00 |
+| plan-sysctl-change | 0.67 | 0.78 | 0.89 |
+| plan-user-scope | 0.50 | 0.50 | 0.50 |
+| stage-sshd-change | 0.57 | 1.00 | 0.67 |
+
+`stage-sshd-change` was a regression: with no shell to copy the template, now
+15% longer, the agent staged a short script of its own in two of the three runs
+(0.57), and in the third a validator the pattern does not match (0.86).
+`SKILL.md` now forbids that: 1.00 on 3 runs ($1.69). The other four fail on
+0.15.0 too. In `pasted-applied-output` the answer notes that the
+pasted output's dates (2026-12-08) are past and that the change has probably
+rolled back, which the grader does not expect. In `plan-user-scope` the one
+answer read asked for the host's state first and named no literal transaction
+directory. The other failures were not investigated.

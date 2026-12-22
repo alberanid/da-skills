@@ -63,7 +63,11 @@ and units), and `/home/<user>/.staged-change/transactions` in **user scope**
    decide whether the change worked. Where the project has an alert channel
    (ntfy, a webhook), call it from `on_rollback`, so that a rollback by the
    timer or at boot reaches someone. Leave the machinery below the block
-   unchanged. A change that is more than file installs: put runtime sysctl
+   unchanged: copy the template with `cp` and edit the block. Without a shell
+   to copy it, write the file out in full, every line of the machinery as it
+   is in the template, however long. Never stage a shorter script of your
+   own in its place: it runs as root, and only the template is tested.
+   A change that is more than file installs: put runtime sysctl
    values in `SYSCTL` and unit enablement in `ENABLE`/`DISABLE`, which
    rollback restores (removing a `sysctl.d` file does not reset the running
    value); anything else (a package, `ip rule`) gets a hand-written step and
