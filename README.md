@@ -1,6 +1,9 @@
 # da-skills
 
-Agent skills for Claude Code, packaged as one plugin.
+Agent skills for Claude Code and other harnesses, packaged as one plugin.
+
+Right now the only skill is `staged-change`, to apply changes to a server
+as a transaction.
 
 ## Install
 
