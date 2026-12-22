@@ -663,8 +663,71 @@ class Shared:
             self.assertFalse(self.dropin.exists())  # the others are restored
             self.assertFalse((self.root / 'ROLLED_BACK.json').exists())
             self.assertTrue(self.boot_files()[1].is_symlink())
-            self.ok('--rollback')
+            self.assertTrue(self.armed())  # it retries
+            self.ok('--expire')
             self.assertEqual(self.live.read_bytes(), b'old\n')
+            self.assertFalse(self.armed())
+
+        def rollback_held_in_reload(self):
+            """A manual --rollback stopped in its reload step until `hold` goes."""
+            hold = self.state / 'hold'
+            (self.bin / 'holder').write_text(
+                '#!/bin/sh\n: >"$STUB_STATE/holding"\n'
+                'while [ -e "$STUB_STATE/hold" ]; do sleep 1; done\n')
+            (self.bin / 'holder').chmod(0o755)
+            self.cfg['reload'].insert(0, ['holder'])
+            self.ok('--apply')
+            (self.state / 'holding').unlink()
+            hold.touch()
+            proc = subprocess.Popen(
+                self.variant.command(self.root / self.variant.TEMPLATE, '--rollback'),
+                env=self.env(), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                start_new_session=True)
+            self.addCleanup(proc.stdout.close)
+            self.assertTrue(self.wait_for((self.state / 'holding').exists))
+            self.assertTrue(self.armed())  # still covered while it works
+            return proc, hold
+
+        def test_rollback_outlives_the_session(self):
+            proc, hold = self.rollback_held_in_reload()
+            proc.stdout.close()  # no reader any more, and the hangup
+            os.killpg(proc.pid, signal.SIGHUP)
+            hold.unlink()
+            self.assertEqual(proc.wait(timeout=20), 0)
+            self.assertEqual(self.marker('ROLLED_BACK.json')['errors'], [])
+            self.assertEqual(self.calls().count('systemctl restart app'), 2)
+            self.assertFalse(self.dropin.parent.exists())
+            self.assertFalse(self.armed())
+            self.assertIn('PASS rolled back', self.syslog()[-1])
+
+        def test_rollback_without_a_reader_restores_everything(self):
+            self.with_steps()
+            self.ok('--apply')
+            read_end, write_end = os.pipe()
+            os.close(read_end)
+            try:
+                code = subprocess.run(
+                    self.variant.command(self.root / self.variant.TEMPLATE, '--rollback'),
+                    env=self.env(), stdout=write_end, stderr=write_end, timeout=60,
+                    check=False).returncode
+            finally:
+                os.close(write_end)
+            self.assertEqual(code, 0)
+            self.assertEqual(self.marker('ROLLED_BACK.json')['errors'], [])
+            self.assertEqual(self.live.read_bytes(), b'old\n')
+            self.assertFalse(self.dropin.parent.exists())
+            self.assertFalse(self.armed())
+
+        def test_killed_rollback_is_finished_by_the_timer(self):
+            proc, hold = self.rollback_held_in_reload()
+            proc.kill()
+            proc.wait(timeout=20)
+            hold.unlink()
+            self.assertFalse((self.root / 'ROLLED_BACK.json').exists())
+            self.assertTrue(self.armed())
+            self.assertIn('PASS rolled back', self.ok('--expire'))
+            self.assertEqual(self.live.read_bytes(), b'old\n')
+            self.assertFalse(self.armed())
 
         # --- evidence, status, guard ---------------------------------------------
 
@@ -1403,11 +1466,12 @@ class Shared:
                             on_boot='off')
             self.ok('--apply')
             self.assertEqual(self.live.read_bytes(), b'new\n')
-            self.assertTrue(self.wait_for((self.root / 'ROLLED_BACK.json').exists),
-                            (self.root / 'rollback.log').read_text())
+            log = self.root / 'rollback.log'
+            self.assertTrue(self.wait_for(lambda: 'PASS rolled back' in log.read_text()),
+                            log.read_text())
+            self.assertTrue((self.root / 'ROLLED_BACK.json').exists())
             self.assertEqual(self.live.read_bytes(), b'old\n')
             self.assertFalse(self.dropin.exists())
-            self.assertIn('PASS rolled back', (self.root / 'rollback.log').read_text())
 
         def test_boot_hook_needs_an_init_system(self):
             if not self.variant.SUPPORTS_SLEEP_TIMER:

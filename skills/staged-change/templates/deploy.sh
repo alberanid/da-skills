@@ -178,9 +178,15 @@ err() {
     return 1
 }
 
+# Prints a line. A terminal that is gone (the session the change cut off) must
+# not stop a rollback: only this subshell gets the SIGPIPE or the write error.
+note() {
+    (printf '%s\n' "$*") 2>/dev/null || :
+}
+
 # Prints a result line; the modes that take the lock also log it to syslog.
 say() {
-    printf '%s\n' "$1"
+    note "$1"
     LAST=$1
     [ "$SYSLOG" = 1 ] || return 0
     case $MODE in --check | --diff | --status | --apply-detached) return 0 ;; esac
@@ -230,11 +236,11 @@ next_steps() { # label command ...
         _label=
     done
     [ -n "$_any" ] || return 0
-    echo "Next, on $HOST:"
+    note "Next, on $HOST:"
     _w=$((_w + 1))
     for _a in "$@"; do
         if [ -z "$_label" ]; then _label=$_a; continue; fi
-        [ -z "$_a" ] || printf "  %-${_w}s %s\n" "$_label:" "$_a"
+        [ -z "$_a" ] || note "$(printf "  %-${_w}s %s" "$_label:" "$_a")"
         _label=
     done
 }
@@ -371,7 +377,7 @@ sysctl_get() {
 
 set_sysctl() { # key value
     _out=$(sysctl -w "$1=$2" 2>&1 </dev/null) || { err "command failed: sysctl -w $1=$2: $_out"; return; }
-    echo "set sysctl $1=$2"
+    note "set sysctl $1=$2"
 }
 
 # Calls "$1 key value" for every SYSCTL line; stops at the first failure.
@@ -433,7 +439,7 @@ save() { # name json
         chmod 600 "$_tmp" && mv -f "$_tmp" "$ROOT/$1" || { err "cannot write $1"; return; }
     # Best effort: a removed staging directory must not stop a mode.
     if [ -n "$STAGE_OUT" ] && ! _why=$(save_evidence "$1" "$2" 2>&1); then
-        echo "warning: no evidence copy of $1: $_why" >&2
+        note "warning: no evidence copy of $1: $_why" >&2
     fi
     return 0
 }
@@ -1165,10 +1171,10 @@ rb_restore() { # live src ...
     if [ "$P_SHA" = - ]; then
         [ -e "$1" ] || [ -L "$1" ] || return 0
         rm -f "$1" || { err "cannot remove $1"; return; }
-        echo "removed $1 (new in this transaction)"
+        note "removed $1 (new in this transaction)"
     else
         put "$ROOT/previous/$P_COPY" "$1" "$P_MODE" "$P_OWNER" "$P_GROUP" || { err "cannot restore $1"; return; }
-        echo "restored $1 ($P_MODE $P_OWNER:$P_GROUP)"
+        note "restored $1 ($P_MODE $P_OWNER:$P_GROUP)"
     fi
 }
 
@@ -1184,6 +1190,9 @@ rb_file() { # live src ...; always succeeds, so that each_file goes on
 }
 
 rollback() {
+    # The session it runs in may be the one its reload cuts: go on without it.
+    # Commands started from here inherit this.
+    trap '' HUP
     [ ! -e "$ROOT/ACCEPTED.json" ] ||
         { err 'accepted transaction: delete ACCEPTED.json only after deciding to roll back an accepted change'; return; }
     if [ -e "$ROOT/ROLLED_BACK.json" ]; then
@@ -1205,7 +1214,9 @@ rollback() {
     done <<EOF
 $_deps
 EOF
-    disarm || return # a manual rollback must not race the timer
+    # The timer stays armed until the files are back: should this rollback die
+    # or fail, the timer runs it again. They cannot race: a timer that fires
+    # meanwhile waits for the lock, then finds ROLLED_BACK.json.
     # Restore only what this transaction wrote: a third version is someone's
     # manual fix, and overwriting it would be worse than leaving it.
     each_file rb_check || return
@@ -1218,27 +1229,31 @@ EOF
         [ -n "$_u" ] && [ "$(enablement "$_u")" != "$_st" ] || continue
         if [ "$_st" = enabled ]; then _verb=enable; else _verb=disable; fi
         _out=$(sctl "$_verb" "$_u" 2>&1 </dev/null) || { rb_error "command failed: systemctl $_verb $_u: $_out"; continue; }
-        echo "${_verb}d $_u"
+        note "${_verb}d $_u"
     done <"$ROOT/previous/enablement"
     while read -r _key _value; do
         [ -z "$_key" ] || set_sysctl "$_key" "$_value" || rb_error "$ERR"
     done <"$ROOT/previous/sysctl"
     each_file rb_file
-    sort -r "$ROOT/previous/created_dirs" | while IFS= read -r _dir; do
-        if rmdir "$_dir" 2>/dev/null; then echo "removed $_dir"; fi # not empty: something else uses it now
-    done
+    while IFS= read -r _dir; do
+        [ -n "$_dir" ] || continue
+        if rmdir "$_dir" 2>/dev/null; then note "removed $_dir"; fi # not empty: something else uses it now
+    done <<EOF
+$(sort -r "$ROOT/previous/created_dirs")
+EOF
     if _out=$(rollback_reload 2>&1); then
-        echo 'ran rollback_reload()'
+        note 'ran rollback_reload()'
     else
         rb_error "reload failed: $_out"
     fi
     wait_units || rb_error "$ERR"
     _diff=$(invariant_changes)
-    # Still pending: the boot hook or a new --rollback retries.
+    # Still pending: the timer, the boot hook or a new --rollback retries.
     [ -z "$RB_KEPT" ] || { err "not every file restored: $RB_ERRORS"; return; }
     _list=$(printf '%s' "$_diff" | sed 's/[^,][^,]*/"&"/g; s/" */"/g')
     save ROLLED_BACK.json "{\"at\": $(js "$(now)"), \"files_restored\": true, \"invariants_differ\": [$_list], \"errors\": [$RB_JSON]}" || return
-    boot_remove || return
+    disarm || rb_error "$ERR"
+    boot_remove || rb_error "$ERR"
     [ -z "$_diff" ] || rb_error "invariants differ from before: $_diff"
     [ -z "$RB_ERRORS" ] || { err "files restored, but $RB_ERRORS"; return; }
     # A failed apply ends on its FAIL line, which says why.

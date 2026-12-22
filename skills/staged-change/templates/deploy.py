@@ -42,6 +42,7 @@ import os
 import pwd
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -162,9 +163,21 @@ def run(*args, check=True, timeout=60):
     return result.stdout.strip()
 
 
+def emit(line, stream=None):
+    """Print a line. A terminal that is gone (the session the change cut off)
+    must not stop a rollback: what follows then goes to /dev/null."""
+    stream = stream or sys.stdout
+    try:
+        print(line, file=stream, flush=True)
+    except OSError:
+        null = os.open(os.devnull, os.O_WRONLY)
+        os.dup2(null, stream.fileno())
+        os.close(null)
+
+
 def say(line, stream=None):
     """Print a result line; outside UNLOCKED modes also log it to syslog."""
-    print(line, file=stream or sys.stdout, flush=True)
+    emit(line, stream)
     RESULTS.append(line)
     if not SYSLOG or MODE in UNLOCKED or not shutil.which('logger'):
         return
@@ -208,9 +221,9 @@ def next_steps(*steps):
     if not steps or MODE in UNATTENDED or os.environ.get('STAGED_CHANGE_UNATTENDED'):
         return
     width = max(len(label) for label, _ in steps) + 1
-    print(f'Next, on {HOST}:')
+    emit(f'Next, on {HOST}:')
     for label, command in steps:
-        print(f"  {label + ':':<{width}} {command}")
+        emit(f"  {label + ':':<{width}} {command}")
 
 
 def pending_steps():
@@ -346,7 +359,7 @@ def save(name, data):
         try:  # best effort: a removed staging directory must not stop a mode
             save_evidence(name, raw)
         except (OSError, Fail) as exc:
-            print(f'warning: no evidence copy of {name}: {exc}', file=sys.stderr, flush=True)
+            emit(f'warning: no evidence copy of {name}: {exc}', sys.stderr)
 
 
 def save_evidence(name, raw):
@@ -878,17 +891,17 @@ def restore_enablement(unit, state):
     if enablement(unit) != state:
         verb = 'enable' if state == 'enabled' else 'disable'
         systemctl(verb, unit, check=True)
-        print(f'{verb}d {unit}')
+        emit(f'{verb}d {unit}')
 
 
 def set_sysctl(key, value):
     run('sysctl', '-w', f'{key}={value}')
-    print(f'set sysctl {key}={value}')
+    emit(f'set sysctl {key}={value}')
 
 
 def reload_step(command):
     run(*command)
-    print('ran ' + shlex.join(command))
+    emit('ran ' + shlex.join(command))
 
 
 def restore_file(live, previous):
@@ -896,14 +909,17 @@ def restore_file(live, previous):
     if previous is None:
         if os.path.lexists(live):
             os.unlink(live)
-            print(f'removed {live} (new in this transaction)')
+            emit(f'removed {live} (new in this transaction)')
         return
     _write_atomic(Path(live), (ROOT / 'previous' / previous['copy']).read_bytes(),
                   int(previous['mode'], 8), (_uid(previous['owner']), _gid(previous['group'])))
-    print(f"restored {live} ({previous['mode']} {previous['owner']}:{previous['group']})")
+    emit(f"restored {live} ({previous['mode']} {previous['owner']}:{previous['group']})")
 
 
 def rollback():
+    # The session it runs in may be the one its reload cuts: go on without it.
+    # Commands started from here inherit this.
+    signal.signal(signal.SIGHUP, signal.SIG_IGN)
     if (ROOT / 'ACCEPTED.json').exists():
         raise Fail('accepted transaction: delete ACCEPTED.json only after deciding '
                    'to roll back an accepted change')
@@ -918,7 +934,9 @@ def rollback():
     for dependent in reversed(dependents()):
         if (Path(dependent) / 'before.json').exists() and not run_tx(dependent, '--rollback'):
             raise Fail('dependent not rolled back, nothing restored here: ' + dependent)
-    disarm()  # a manual rollback must not race the timer
+    # The timer stays armed until the files are back: should this rollback die
+    # or fail, the timer runs it again. They cannot race: a timer that fires
+    # meanwhile waits for the lock, then finds ROLLED_BACK.json.
     # Restore only what this transaction wrote: a third version is someone's
     # manual fix, and overwriting it would be worse than leaving it.
     for live, spec in FILES.items():
@@ -948,7 +966,7 @@ def rollback():
     for directory in reversed(before['created_dirs']):
         try:
             os.rmdir(directory)
-            print('removed ' + directory)
+            emit('removed ' + directory)
         except OSError:  # not empty: something else uses it now
             pass
     for command in RELOAD if ROLLBACK_RELOAD is None else ROLLBACK_RELOAD:
@@ -956,11 +974,12 @@ def rollback():
     attempt(wait_active, UNITS)
     diff = []
     attempt(lambda: diff.extend(invariant_changes(before)))
-    if not all(restored):  # still pending: the boot hook or a new --rollback retries
+    if not all(restored):  # still pending: the timer, the boot hook or --rollback retries
         raise Fail('not every file restored: ' + '; '.join(errors))
     save('ROLLED_BACK.json', {'at': now(), 'files_restored': True, 'invariants_differ': diff,
                               'errors': errors})
-    boot_remove()
+    attempt(disarm)
+    attempt(boot_remove)
     if diff:
         errors.append('invariants differ from before: ' + ', '.join(diff))
     if errors:

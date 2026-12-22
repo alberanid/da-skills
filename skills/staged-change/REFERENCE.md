@@ -291,6 +291,11 @@ the apply ends, then `"apply_exit"` (null when no detached apply finished);
 a result`. The detached apply runs in the unit's clean environment, the same as
 the rollback timer's.
 
+`--rollback` runs in the session, but ignores its hangup and goes on without
+a terminal to print to. Its result line is in syslog and `--status` tells how
+it ended. The timer is disarmed only once every file is back, so a rollback
+that is killed halfway is run again at `rollback_at`.
+
 Keep a second session open over another path (console, out-of-band network)
 when one exists.
 
@@ -375,7 +380,8 @@ until its accepted dependents are rolled back the same way.
   next time the read-back runs long.
 - **Rollback refused, `changed outside this transaction`**: a third version is
   live, probably a manual fix. The script restores nothing. The originals are
-  in `previous/`. Decide by hand.
+  in `previous/`. Decide by hand; a timer that is still armed will try again
+  at `rollback_at`, and refuse the same way while the third version is live.
 - **Rollback restored the files but invariants differ**: the restart did not
   bring the old behaviour back, for example because of runtime state or a
   dependent service. `ROLLED_BACK.json` names the keys. Diagnose before
@@ -389,8 +395,9 @@ until its accepted dependents are rolled back the same way.
   `rollback_reload()` as `a || rc=1; b || rc=1; return $rc` (with `rc=0`
   first).
 - **`not every file restored`** (disk full, read-only filesystem): there is no
-  `ROLLED_BACK.json` and the boot hook stays, so `--rollback` can be run again
-  once the cause is gone, and the next boot tries by itself. To finish by
+  `ROLLED_BACK.json`, and the timer (unless it is what ran the rollback) and
+  the boot hook stay, so the rollback is tried again at `rollback_at` and at
+  the next boot, or with `--rollback` once the cause is gone. To finish by
   hand, use `previous/`, with modes and owners from `before.json`.
 - **`systemd-run` refuses** (the unit name already exists), or the boot hook
   cannot be written: the apply aborts before any write and the transaction
