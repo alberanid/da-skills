@@ -172,6 +172,12 @@ Unit start times (`PROTECTED_UNITS`) are compared only within one boot; after
 a reboot every unit has restarted, so verify and rollback skip them and still
 compare files, paths and probes.
 
+A crash or a power loss is a reboot too, and can come seconds after the
+first write. So `--apply` runs `sync` before that write: the hook, the script
+and the originals are on disk by then (a `sync` that hangs or fails refuses
+the apply). Installed and restored files are synced before they are renamed
+into place, and the markers as they are written.
+
 The hook runs only once the host boots far enough to reach
 `multi-user.target`. A change that stops the boot before that (`fstab`,
 initramfs, the kernel command line on a host that fails to come up) still
@@ -303,7 +309,7 @@ when one exists.
 
 Use `deploy.sh`. Besides shell builtins it runs `basename cat chmod chown cp
 cut date dirname grep head id ln ls mkdir mktemp mv pidof rm rmdir sed
-sha256sum sleep sort tr uname`, all BusyBox applets; `stat` and `flock` when
+sha256sum sleep sort sync tr uname`, all BusyBox applets; `stat` and `flock` when
 present (without `stat` it reads modes and owners from `ls -ld`), `diff` for
 `--diff` (without it `--diff` names each file whose content differs: diff a
 read-back copy on the workstation), `sysctl` for `SYSCTL`, and `logger` for
@@ -311,7 +317,7 @@ syslog (skipped without it). Builds trim applets (OpenWrt's has no `stat`
 or `diff`; Ubuntu's 1.37 has no `nohup`), so check before staging:
 
 ```sh
-for a in basename cat chmod chown cp cut date dirname grep head id ln ls mkdir mktemp mv pidof rm rmdir sed sha256sum sleep sort tr uname; do command -v "$a" >/dev/null || echo "missing $a"; done
+for a in basename cat chmod chown cp cut date dirname grep head id ln ls mkdir mktemp mv pidof rm rmdir sed sha256sum sleep sort sync tr uname; do command -v "$a" >/dev/null || echo "missing $a"; done
 ```
 
 It is tested under dash, under BusyBox `sh` with exactly these applets on
@@ -394,7 +400,8 @@ until its accepted dependents are rolled back the same way.
   its first failure, so when a later command must run regardless, write
   `rollback_reload()` as `a || rc=1; b || rc=1; return $rc` (with `rc=0`
   first).
-- **`not every file restored`** (disk full, read-only filesystem): there is no
+- **`not every file restored`** (disk full, read-only filesystem, or `saved
+  copy damaged`: its hash is not the recorded one): there is no
   `ROLLED_BACK.json`, and the timer (unless it is what ran the rollback) and
   the boot hook stay, so the rollback is tried again at `rollback_at` and at
   the next boot, or with `--rollback` once the cause is gone. To finish by

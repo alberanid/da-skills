@@ -36,7 +36,7 @@ BUSYBOX = shutil.which('busybox')
 # stat is used when present, ls -ld otherwise (OpenWrt's BusyBox has no stat):
 # this variant goes without it.
 APPLETS = ('basename cat chmod chown cp cut date dirname grep head id ln ls mkdir mktemp mv '
-           'pidof rm rmdir sed sh sha256sum sleep sort tr uname').split()
+           'pidof rm rmdir sed sh sha256sum sleep sort sync tr uname').split()
 OPTIONAL_APPLETS = ['diff']  # --diff only; logger (syslog) is stubbed
 
 
@@ -124,6 +124,14 @@ case $1 in
     [ -e "$STUB_STATE/sysctl-$key" ] || { echo "sysctl: unknown key '$key'" >&2; exit 255; }
     printf '%s\n' "${2#*=}" | tr ' ' '\t' >"$STUB_STATE/sysctl-$key" ;;
 esac
+'''
+
+# Also spares the machine that runs the tests: logs the watched live file and
+# the installed boot hooks as they are at each sync.
+STUB_SYNC = r'''#!/bin/sh
+hook=$(ls "$STUB_STATE/../units" 2>/dev/null | head -n 1)
+echo "$(cat "$STUB_WATCH" 2>/dev/null) $hook" >>"$STUB_STATE/syncs"
+[ ! -e "$STUB_STATE/fail-sync" ] || exit 1
 '''
 
 STUB_SUDO = r'''#!/bin/sh
@@ -297,7 +305,8 @@ class Shared:
             for name, body in [('systemctl', STUB_SYSTEMCTL), ('systemd-run', STUB_SYSTEMD_RUN),
                                ('checkconf', STUB_CHECKCONF), ('loginctl', STUB_LOGINCTL),
                                ('logger', STUB_LOGGER), ('alert', STUB_ALERT),
-                               ('sysctl', STUB_SYSCTL), ('sudo', STUB_SUDO)]:
+                               ('sysctl', STUB_SYSCTL), ('sync', STUB_SYNC),
+                               ('sudo', STUB_SUDO)]:
                 (self.bin / name).write_text(body)
                 (self.bin / name).chmod(0o755)
             if isinstance(self.variant, BusyBoxVariant):
@@ -457,6 +466,21 @@ class Shared:
             self.assertFalse((self.root / 'before.json').exists())
             self.assertFalse((self.root / 'previous').exists())
             (self.state / 'fail-run').unlink()
+            self.ok('--apply')
+
+        def test_apply_syncs_the_rollback_before_the_first_write(self):
+            self.ok('--apply')
+            syncs = (self.state / 'syncs').read_text().splitlines()
+            self.assertIn(f'old {self.root.name}-boot.service', syncs)
+
+        def test_failed_sync_changes_nothing_and_frees_the_transaction(self):
+            (self.state / 'fail-sync').touch()
+            self.fails('--apply', 'sync')
+            self.assertEqual(self.live.read_bytes(), b'old\n')
+            self.assertEqual(self.armed(), [])
+            self.assertFalse(self.boot_files()[1].is_symlink())
+            self.assertFalse((self.root / 'before.json').exists())
+            (self.state / 'fail-sync').unlink()
             self.ok('--apply')
 
         def test_restarting_a_protected_unit_fails_and_rolls_back(self):
@@ -667,6 +691,16 @@ class Shared:
             self.ok('--expire')
             self.assertEqual(self.live.read_bytes(), b'old\n')
             self.assertFalse(self.armed())
+
+        def test_damaged_saved_copy_is_not_restored(self):
+            self.ok('--apply')
+            copy = self.root / 'previous' / (
+                self.marker('before.json')['previous'][str(self.live)]['copy'])
+            copy.write_bytes(b'')
+            self.fails('--rollback', f'saved copy damaged, not restored: {self.live}')
+            self.assertEqual(self.live.read_bytes(), b'new\n')
+            self.assertFalse(self.dropin.exists())  # the others are restored
+            self.assertFalse((self.root / 'ROLLED_BACK.json').exists())
 
         def rollback_held_in_reload(self):
             """A manual --rollback stopped in its reload step until `hold` goes."""

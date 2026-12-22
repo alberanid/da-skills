@@ -331,10 +331,14 @@ def wait_active(units, timeout=30):
 
 
 def _write_atomic(path, raw, mode, owner=None):
+    """Replace `path`. Synced, so that a crash leaves the old content or the
+    new, not the empty file that delayed allocation can leave."""
     fd, tmp = tempfile.mkstemp(dir=path.parent, prefix='.' + path.name + '.')
     try:
         with os.fdopen(fd, 'wb') as fh:
             fh.write(raw)
+            fh.flush()
+            os.fsync(fh.fileno())
         if owner is not None:
             os.chown(tmp, *owner)
         os.chmod(tmp, mode)  # after chown, which may clear set-id bits
@@ -343,6 +347,13 @@ def _write_atomic(path, raw, mode, owner=None):
         if os.path.lexists(tmp):
             os.unlink(tmp)
         raise
+    directory = os.open(path.parent, os.O_RDONLY)
+    try:
+        os.fsync(directory)
+    except OSError:
+        pass  # not supported there (some FUSE filesystems); the file is in place
+    finally:
+        os.close(directory)
 
 
 def load(name):
@@ -760,6 +771,9 @@ def apply():
         if ON_BOOT != 'off':
             boot_install()
             print(f'boot hook installed: {boot_paths()[0]} (ON_BOOT={ON_BOOT})')
+        # Everything the boot hook needs (it, this script, the originals) must
+        # survive a crash that the first write causes.
+        run('sync')
     except BaseException:
         disarm()
         boot_remove()
@@ -911,8 +925,11 @@ def restore_file(live, previous):
             os.unlink(live)
             emit(f'removed {live} (new in this transaction)')
         return
-    _write_atomic(Path(live), (ROOT / 'previous' / previous['copy']).read_bytes(),
-                  int(previous['mode'], 8), (_uid(previous['owner']), _gid(previous['group'])))
+    raw = (ROOT / 'previous' / previous['copy']).read_bytes()
+    if hashlib.sha256(raw).hexdigest() != previous['sha256']:
+        raise Fail(f"saved copy damaged, not restored: {live} (previous/{previous['copy']})")
+    _write_atomic(Path(live), raw, int(previous['mode'], 8),
+                  (_uid(previous['owner']), _gid(previous['group'])))
     emit(f"restored {live} ({previous['mode']} {previous['owner']}:{previous['group']})")
 
 

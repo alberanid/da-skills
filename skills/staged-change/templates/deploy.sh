@@ -425,9 +425,11 @@ EOF
     echo "$_n"
 }
 
+# Synced before the rename, so that a crash leaves the old content or the new,
+# not the empty file that delayed allocation can leave.
 put() { # src live mode owner group
     _tmp=$(mktemp "$(dirname "$2")/.$(basename "$2").XXXXXX") || return 1
-    if cp "$1" "$_tmp" && chown "$4:$5" "$_tmp" && chmod "$3" "$_tmp" && mv -f "$_tmp" "$2"; then
+    if cp "$1" "$_tmp" && chown "$4:$5" "$_tmp" && chmod "$3" "$_tmp" && { sync; mv -f "$_tmp" "$2"; }; then
         return 0
     fi
     rm -f "$_tmp"
@@ -437,6 +439,7 @@ put() { # src live mode owner group
 save() { # name json
     _tmp=$(mktemp "$ROOT/.$1.XXXXXX") && printf '%s\n' "$2" >"$_tmp" &&
         chmod 600 "$_tmp" && mv -f "$_tmp" "$ROOT/$1" || { err "cannot write $1"; return; }
+    sync # a crash right after must not undo an accept or a re-arm
     # Best effort: a removed staging directory must not stop a mode.
     if [ -n "$STAGE_OUT" ] && ! _why=$(save_evidence "$1" "$2" 2>&1); then
         note "warning: no evidence copy of $1: $_why" >&2
@@ -1042,8 +1045,10 @@ apply() {
     fi
     timer_rec
     echo "armed $(timer_name): rollback at $TIMER_AT"
-    # And its boot-time half, which a reboot does not clear.
-    if [ "$ON_BOOT" != off ] && ! boot_install; then
+    # And its boot-time half, which a reboot does not clear. Everything it
+    # needs (the hook, this script, the originals) must survive a crash that
+    # the first write causes: hence the sync.
+    if ! { { [ "$ON_BOOT" = off ] || boot_install; } && { sync || err 'sync failed'; }; }; then
         _e=$ERR
         disarm
         boot_remove
@@ -1173,6 +1178,8 @@ rb_restore() { # live src ...
         rm -f "$1" || { err "cannot remove $1"; return; }
         note "removed $1 (new in this transaction)"
     else
+        [ "$(sha "$ROOT/previous/$P_COPY")" = "$P_SHA" ] ||
+            { err "saved copy damaged, not restored: $1 (previous/$P_COPY)"; return; }
         put "$ROOT/previous/$P_COPY" "$1" "$P_MODE" "$P_OWNER" "$P_GROUP" || { err "cannot restore $1"; return; }
         note "restored $1 ($P_MODE $P_OWNER:$P_GROUP)"
     fi
