@@ -616,6 +616,56 @@ class Shared:
             self.assertEqual(self.live.read_bytes(), b'manual fix\n')
             self.assertTrue(self.dropin.exists())
 
+        def failing_command(self, name):
+            """A command that fails while <state>/fail-<name> exists."""
+            (self.bin / name).write_text(
+                f'#!/bin/sh\necho "{name}" >>"$STUB_STATE/calls"\n'
+                f'[ ! -e "$STUB_STATE/fail-{name}" ] || {{ echo "{name} broke" >&2; exit 1; }}\n')
+            (self.bin / name).chmod(0o755)
+            return [name]
+
+        def test_failed_steps_do_not_stop_the_rollback(self):
+            self.with_steps()
+            self.ok('--apply')
+            (self.state / 'sysctl-vm.swappiness').unlink()  # e.g. an interface that is gone
+            (self.state / 'fail-disable-new.timer').touch()
+            out = self.fails('--expire', 'files restored, but ')
+            self.assertIn('systemctl disable new.timer', out)
+            self.assertIn("unknown key 'vm.swappiness'", out)
+            self.assertEqual(self.live.read_bytes(), b'old\n')
+            self.assertFalse(self.dropin.exists())
+            self.assertEqual(self.kernel('net.ipv4.ip_local_port_range'), ['32768', '60999'])
+            self.assertEqual(self.enabled('old.service'), 'enabled')
+            self.assertEqual(self.calls().count('systemctl restart app'), 2)
+            self.assertEqual(len(self.marker('ROLLED_BACK.json')['errors']), 2)
+            self.assertIn(', with errors: see ROLLED_BACK.json', self.ok('--status'))
+            self.assertEqual(len(self.alerts()), 1)
+
+        def test_failed_reload_in_rollback_is_reported_as_restored(self):
+            self.cfg['reload'].insert(0, self.failing_command('reloader'))
+            self.ok('--apply')
+            (self.state / 'fail-reloader').touch()
+            self.fails('--rollback', 'files restored, but ')
+            self.assertEqual(self.live.read_bytes(), b'old\n')
+            self.assertIn('reloader broke', self.marker('ROLLED_BACK.json')['errors'][0])
+            self.assertFalse(self.boot_files()[1].is_symlink())
+            if self.variant.TEMPLATE == 'deploy.py':  # deploy.sh: reload() is one `&&` chain
+                self.assertEqual(self.calls().count('systemctl restart app'), 2)
+
+        @unittest.skipIf(os.geteuid() == 0, 'running as root')
+        def test_unrestorable_file_leaves_the_rollback_pending(self):
+            self.ok('--apply')
+            self.etc.chmod(0o500)
+            try:
+                self.fails('--rollback', 'not every file restored: ')
+            finally:
+                self.etc.chmod(0o755)
+            self.assertFalse(self.dropin.exists())  # the others are restored
+            self.assertFalse((self.root / 'ROLLED_BACK.json').exists())
+            self.assertTrue(self.boot_files()[1].is_symlink())
+            self.ok('--rollback')
+            self.assertEqual(self.live.read_bytes(), b'old\n')
+
         # --- evidence, status, guard ---------------------------------------------
 
         def test_evidence_copies_go_to_stage_out(self):

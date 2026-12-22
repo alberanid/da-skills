@@ -17,7 +17,7 @@ script. Both variants write the same JSON markers (the keys below):
 | `verified.json` | `--apply`, `--verify`, `--accept` | last passing verification |
 | `boot.json` | `--boot` | the boot that re-armed the window (`ON_BOOT='rearm'`) |
 | `ACCEPTED.json` | `--accept`, `--expire` | `by`: `user` or `expiry`; blocks `--rollback` |
-| `ROLLED_BACK.json` | `--rollback`, `--expire`, `--boot` | restore done; `invariants_differ` lists what did not come back |
+| `ROLLED_BACK.json` | `--rollback`, `--expire`, `--boot` | every file restored; `errors` lists the other steps that failed, `invariants_differ` what did not come back |
 | `boot.log` | `--boot` from an init script | its output (`deploy.sh` without systemd) |
 | `dependents` | a dependent's `--apply` | one line per transaction applied with `AFTER` naming this one |
 
@@ -380,9 +380,18 @@ until its accepted dependents are rolled back the same way.
   bring the old behaviour back, for example because of runtime state or a
   dependent service. `ROLLED_BACK.json` names the keys. Diagnose before
   retrying.
-- **Rollback fails partway** (a reload command fails): the timer is already
-  disarmed. Finish from `previous/` by hand, using `before.json` for modes and
-  owners.
+- **Rollback restored the files but a step failed** (`files restored, but …`):
+  a rollback runs every step whatever the others do, so a sysctl key that is
+  gone or a failing restart does not keep the files from coming back.
+  `ROLLED_BACK.json` lists the failures in `errors`; finish those by hand. In
+  `deploy.sh`, `rollback_reload()` is one step: a `&&` chain in it stops at
+  its first failure, so when a later command must run regardless, write
+  `rollback_reload()` as `a || rc=1; b || rc=1; return $rc` (with `rc=0`
+  first).
+- **`not every file restored`** (disk full, read-only filesystem): there is no
+  `ROLLED_BACK.json` and the boot hook stays, so `--rollback` can be run again
+  once the cause is gone, and the next boot tries by itself. To finish by
+  hand, use `previous/`, with modes and owners from `before.json`.
 - **`systemd-run` refuses** (the unit name already exists), or the boot hook
   cannot be written: the apply aborts before any write and the transaction
   stays unused. Inspect the leftover unit, then choose a new stamp.

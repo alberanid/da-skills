@@ -764,8 +764,7 @@ def apply():
                           (_uid(spec['owner']), _gid(spec['group'])))
             print(f"installed {live} ({spec['mode']:04o} {spec['owner']}:{spec['group']})")
         for key, value in SYSCTL.items():
-            run('sysctl', '-w', f'{key}={value}')
-            print(f'set sysctl {key}={value}')
+            set_sysctl(key, value)
         for unit in ENABLE:
             systemctl('enable', unit, check=True)
             print('enabled ' + unit)
@@ -773,8 +772,7 @@ def apply():
             systemctl('disable', unit, check=True)
             print('disabled ' + unit)
         for command in RELOAD:
-            run(*command)
-            print('ran ' + shlex.join(command))
+            reload_step(command)
         verify()
     except BaseException as exc:
         say(f'FAIL apply: {exc}; rolling back now', sys.stderr)
@@ -876,6 +874,35 @@ def accept(by='user'):
     say('PASS accepted; timed rollback cancelled')
 
 
+def restore_enablement(unit, state):
+    if enablement(unit) != state:
+        verb = 'enable' if state == 'enabled' else 'disable'
+        systemctl(verb, unit, check=True)
+        print(f'{verb}d {unit}')
+
+
+def set_sysctl(key, value):
+    run('sysctl', '-w', f'{key}={value}')
+    print(f'set sysctl {key}={value}')
+
+
+def reload_step(command):
+    run(*command)
+    print('ran ' + shlex.join(command))
+
+
+def restore_file(live, previous):
+    """Put back the saved copy of `live`, or remove it if it was not there."""
+    if previous is None:
+        if os.path.lexists(live):
+            os.unlink(live)
+            print(f'removed {live} (new in this transaction)')
+        return
+    _write_atomic(Path(live), (ROOT / 'previous' / previous['copy']).read_bytes(),
+                  int(previous['mode'], 8), (_uid(previous['owner']), _gid(previous['group'])))
+    print(f"restored {live} ({previous['mode']} {previous['owner']}:{previous['group']})")
+
+
 def rollback():
     if (ROOT / 'ACCEPTED.json').exists():
         raise Fail('accepted transaction: delete ACCEPTED.json only after deciding '
@@ -899,27 +926,25 @@ def rollback():
         current = sha(live) if Path(live).is_file() else None
         if current not in {sha(ROOT / spec['src']), previous and previous['sha256']}:
             raise Fail('changed outside this transaction, nothing restored: ' + live)
+    # From here every step runs whatever the others do: a sysctl key that is
+    # gone or a failing restart must not keep the files from being restored.
+    errors = []
+
+    def attempt(step, *args):
+        try:
+            step(*args)
+        except Exception as exc:  # noqa: BLE001 - collected for the FAIL line
+            errors.append(str(exc) if isinstance(exc, Fail) else f'{type(exc).__name__}: {exc}')
+            return False
+        return True
+
     # The inverse order of apply: enablement while the unit files are still
     # there to disable, then sysctl, then the files.
     for unit, state in before.get('enablement', {}).items():
-        if enablement(unit) != state:
-            verb = 'enable' if state == 'enabled' else 'disable'
-            systemctl(verb, unit, check=True)
-            print(f'{verb}d {unit}')
+        attempt(restore_enablement, unit, state)
     for key, value in before.get('sysctl', {}).items():
-        run('sysctl', '-w', f'{key}={value}')
-        print(f'set sysctl {key}={value}')
-    for live in FILES:
-        previous = before['previous'][live]
-        if previous is None:
-            if os.path.lexists(live):
-                os.unlink(live)
-                print(f'removed {live} (new in this transaction)')
-        else:
-            _write_atomic(Path(live), (ROOT / 'previous' / previous['copy']).read_bytes(),
-                          int(previous['mode'], 8),
-                          (_uid(previous['owner']), _gid(previous['group'])))
-            print(f"restored {live} ({previous['mode']} {previous['owner']}:{previous['group']})")
+        attempt(set_sysctl, key, value)
+    restored = [attempt(restore_file, live, before['previous'][live]) for live in FILES]
     for directory in reversed(before['created_dirs']):
         try:
             os.rmdir(directory)
@@ -927,14 +952,19 @@ def rollback():
         except OSError:  # not empty: something else uses it now
             pass
     for command in RELOAD if ROLLBACK_RELOAD is None else ROLLBACK_RELOAD:
-        run(*command)
-        print('ran ' + shlex.join(command))
-    wait_active(UNITS)
-    diff = invariant_changes(before)
-    save('ROLLED_BACK.json', {'at': now(), 'files_restored': True, 'invariants_differ': diff})
+        attempt(reload_step, command)
+    attempt(wait_active, UNITS)
+    diff = []
+    attempt(lambda: diff.extend(invariant_changes(before)))
+    if not all(restored):  # still pending: the boot hook or a new --rollback retries
+        raise Fail('not every file restored: ' + '; '.join(errors))
+    save('ROLLED_BACK.json', {'at': now(), 'files_restored': True, 'invariants_differ': diff,
+                              'errors': errors})
     boot_remove()
     if diff:
-        raise Fail('files restored, but invariants differ from before: ' + ', '.join(diff))
+        errors.append('invariants differ from before: ' + ', '.join(diff))
+    if errors:
+        raise Fail('files restored, but ' + '; '.join(errors))
     if MODE != '--apply':  # a failed apply ends on its FAIL line, which says why
         prune_steps('unless retrying, remove the staging directory')
     say('PASS rolled back; original files restored, invariants match')
@@ -1002,7 +1032,10 @@ def describe(state, timer):
     """--status in words, then the next steps for that state."""
     markers = state['markers']
     if 'ROLLED_BACK.json' in markers:
-        phase = f"rolled back at {load('ROLLED_BACK.json')['at']}"
+        rolled_back = load('ROLLED_BACK.json')
+        phase = f"rolled back at {rolled_back['at']}"
+        if rolled_back.get('errors'):
+            phase += ', with errors: see ROLLED_BACK.json'
     elif 'ACCEPTED.json' in markers:
         accepted = load('ACCEPTED.json')
         phase = f"accepted at {accepted['at']} by {accepted['by']}"

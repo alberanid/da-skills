@@ -1172,6 +1172,17 @@ rb_restore() { # live src ...
     fi
 }
 
+# Collects a failed rollback step for the FAIL line and ROLLED_BACK.json.
+rb_error() {
+    RB_ERRORS=${RB_ERRORS:+$RB_ERRORS; }$*
+    RB_JSON="${RB_JSON:+$RB_JSON, }$(js "$*")"
+}
+
+rb_file() { # live src ...; always succeeds, so that each_file goes on
+    rb_restore "$@" || { rb_error "$ERR"; RB_KEPT=1; }
+    return 0
+}
+
 rollback() {
     [ ! -e "$ROOT/ACCEPTED.json" ] ||
         { err 'accepted transaction: delete ACCEPTED.json only after deciding to roll back an accepted change'; return; }
@@ -1198,29 +1209,38 @@ EOF
     # Restore only what this transaction wrote: a third version is someone's
     # manual fix, and overwriting it would be worse than leaving it.
     each_file rb_check || return
+    # From here every step runs whatever the others do: a sysctl key that is
+    # gone or a failing restart must not keep the files from being restored.
+    RB_ERRORS='' RB_JSON='' RB_KEPT=''
     # The inverse order of apply: enablement while the unit files are still
     # there to disable, then sysctl, then the files.
     while read -r _u _st; do
         [ -n "$_u" ] && [ "$(enablement "$_u")" != "$_st" ] || continue
         if [ "$_st" = enabled ]; then _verb=enable; else _verb=disable; fi
-        _out=$(sctl "$_verb" "$_u" 2>&1 </dev/null) || { err "command failed: systemctl $_verb $_u: $_out"; return; }
+        _out=$(sctl "$_verb" "$_u" 2>&1 </dev/null) || { rb_error "command failed: systemctl $_verb $_u: $_out"; continue; }
         echo "${_verb}d $_u"
     done <"$ROOT/previous/enablement"
     while read -r _key _value; do
-        [ -z "$_key" ] || set_sysctl "$_key" "$_value" || return
+        [ -z "$_key" ] || set_sysctl "$_key" "$_value" || rb_error "$ERR"
     done <"$ROOT/previous/sysctl"
-    each_file rb_restore || return
+    each_file rb_file
     sort -r "$ROOT/previous/created_dirs" | while IFS= read -r _dir; do
         if rmdir "$_dir" 2>/dev/null; then echo "removed $_dir"; fi # not empty: something else uses it now
     done
-    _out=$(rollback_reload 2>&1) || { err "reload failed: $_out"; return; }
-    echo 'ran rollback_reload()'
-    wait_units || return
+    if _out=$(rollback_reload 2>&1); then
+        echo 'ran rollback_reload()'
+    else
+        rb_error "reload failed: $_out"
+    fi
+    wait_units || rb_error "$ERR"
     _diff=$(invariant_changes)
+    # Still pending: the boot hook or a new --rollback retries.
+    [ -z "$RB_KEPT" ] || { err "not every file restored: $RB_ERRORS"; return; }
     _list=$(printf '%s' "$_diff" | sed 's/[^,][^,]*/"&"/g; s/" */"/g')
-    save ROLLED_BACK.json "{\"at\": $(js "$(now)"), \"files_restored\": true, \"invariants_differ\": [$_list]}" || return
+    save ROLLED_BACK.json "{\"at\": $(js "$(now)"), \"files_restored\": true, \"invariants_differ\": [$_list], \"errors\": [$RB_JSON]}" || return
     boot_remove || return
-    [ -z "$_diff" ] || { err "files restored, but invariants differ from before: $_diff"; return; }
+    [ -z "$_diff" ] || rb_error "invariants differ from before: $_diff"
+    [ -z "$RB_ERRORS" ] || { err "files restored, but $RB_ERRORS"; return; }
     # A failed apply ends on its FAIL line, which says why.
     [ "$MODE" = --apply ] || prune_steps 'unless retrying, remove the staging directory'
     say 'PASS rolled back; original files restored, invariants match'
@@ -1306,6 +1326,7 @@ json_str() {
 describe() {
     if [ -e "$ROOT/ROLLED_BACK.json" ]; then
         _phase="rolled back at $(json_str ROLLED_BACK.json at)"
+        ! grep -q '"errors": \["' "$ROOT/ROLLED_BACK.json" || _phase="$_phase, with errors: see ROLLED_BACK.json"
     elif [ -e "$ROOT/ACCEPTED.json" ]; then
         _phase="accepted at $(json_str ACCEPTED.json at) by $(json_str ACCEPTED.json by)"
     elif [ -e "$ROOT/before.json" ]; then
