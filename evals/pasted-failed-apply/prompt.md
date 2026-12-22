@@ -14,4 +14,4 @@ PASS rolled back; original files restored, invariants match
 FAIL apply: invariants changed: probes.dns_lan
 ```
 
-What now, should I run `--rollback` or `--accept`?
+It's 11:03 UTC on 2026-12-08. What now, should I run `--rollback` or `--accept`?
