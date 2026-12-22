@@ -40,9 +40,9 @@ It needs read-write `/dev/kvm` (the `kvm` group), `qemu-system-x86_64`,
 sites. Images are cached in `~/.cache/staged-change-vm`
 (`$STAGED_CHANGE_VM_CACHE`; 1.4 GB for all six, Rocky's 649 MB the largest)
 and checked against the upstream checksum file on every run. Each guest
-takes 2–3 min (two reboots, a 60 s timer; Rocky's first run 5 min with the
-download), all six about 18 min (estimated: the other five took 13 min
-together); Debian and Rocky guests take 1.5 GB of RAM, Alpine 512 MB,
+takes 3–4 min (two reboots, two crashes, a 60 s timer; Rocky's first run
+longer, with the download), all six 18 min, or 4 min as six parallel
+processes with one environment each; Debian and Rocky guests take 1.5 GB of RAM, Alpine 512 MB,
 OpenWrt 256 MB. A failing run keeps
 `<cache>/runs/<stamp>-<env>/` (serial log, overlay, `guest.tar` with the
 transactions and the guest's logs) and prints its path; a passing run

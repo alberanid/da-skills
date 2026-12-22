@@ -9,7 +9,8 @@ repository root:
 
 One guest per environment, every scenario on it at once: the transactions
 are applied, two reboots and one 60 s timer later each one's state is
-checked against what its ON_BOOT, AFTER and window imply.
+checked against what its ON_BOOT, AFTER and window imply. Last, two more are
+applied and the guest is reset right after each, without a sync.
 """
 import json
 import os
@@ -48,6 +49,8 @@ def transactions(env):
         Tx('ext1', b), Tx('ext2', a, after='ext1'),
         # the timer fires with nobody logged in
         Tx('timer1', a, window=TIMER_WINDOW), Tx('timer2', b, window=TIMER_WINDOW),
+        # applied after the reboots, the guest reset right after: see crashes()
+        Tx('crash1', a), Tx('crash2', b),
     ]
 
 
@@ -176,6 +179,13 @@ class Shared:
         def names(self, prefix):
             return [n for n in self.txs if n.startswith(prefix)]
 
+        def apply(self, name):
+            result = self.sh(self.layout.apply_command(self.txs[name]), check=False, timeout=180)
+            self.assertEqual(result.returncode, 0,
+                             f'{name} apply.sh: {result.stdout}{result.stderr}')
+            self.assertIn('Applied at', result.stdout)
+            self.assertIn('detached', result.stdout)
+
         # the run
 
         def test_scenarios(self):
@@ -188,17 +198,14 @@ class Shared:
             self.sh(f'{self.layout.sudo}sh {self.layout.stage}/setup.sh')
 
             applied = {}
-            for name, tx in self.txs.items():
-                result = self.sh(self.layout.apply_command(tx), check=False, timeout=180)
-                self.assertEqual(result.returncode, 0,
-                                 f'{name} apply.sh: {result.stdout}{result.stderr}')
-                self.assertIn('Applied at', result.stdout)
-                self.assertIn('detached', result.stdout)
+            first = [n for n in self.txs if n not in self.names('crash')]
+            for name in first:
+                self.apply(name)
                 applied[name] = time.monotonic()
-            for name in self.txs:
+            for name in first:
                 self.assert_pending(name)
             syslog = self.syslog()
-            for name in self.txs:
+            for name in first:
                 with self.subTest(syslog=name):
                     self.assertIn(f'{name}-{self.layout.stamp} --apply: Applied at', syslog)
 
@@ -210,6 +217,8 @@ class Shared:
 
             self.machine.reboot()
             self.second_boot()
+
+            self.crashes()
             type(self).passed = True
 
         def extend_and_accept_dependent(self):
@@ -270,6 +279,20 @@ class Shared:
                 with self.subTest(no_boot_hook_ran=name):
                     self.assertNotIn(f'{name}-{self.layout.stamp} --boot', journal)
             self.assert_unattended_quiet('boot', self.names('rearm'))
+
+        def crashes(self):
+            """The host dies within a second or two of the apply, before the
+            kernel writes anything back by itself: the boot hook, the script
+            and the originals must be on disk all the same."""
+            for name in self.names('crash'):
+                self.apply(name)
+                self.machine.crash()
+                self.assert_rolled_back(name)
+                with self.subTest(alert=name):
+                    self.assertIn(f'{name}-{self.layout.stamp} --boot: PASS rolled back',
+                                  self.alerts())
+            for name in self.names('keep') + self.names('ext'):
+                self.assert_accepted(name)
 
 
 class ChecksumFiles(unittest.TestCase):

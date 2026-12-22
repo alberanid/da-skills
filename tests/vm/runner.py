@@ -292,6 +292,14 @@ class Machine:
                   timeout=30)
         return self.wait_boot(old)
 
+    def crash(self):
+        """Reset the guest at once: no shutdown, no sync."""
+        old = self.boot_id()
+        if not old:
+            raise VMError('guest unreachable before crash')
+        self.root('echo b >/proc/sysrq-trigger', check=False, timeout=30)
+        return self.wait_boot(old)
+
     def collect(self, paths):
         """Copy the guest paths that exist into the run directory, for a failed run."""
         if not self.proc or self.proc.poll() is not None:

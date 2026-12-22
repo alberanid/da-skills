@@ -1,6 +1,6 @@
 # Plan
 
-Open work for the `staged-change` skill, as of 2026-12-21 (plugin 0.14.4).
+Open work for the `staged-change` skill, as of 2026-12-22 (plugin 0.15.0).
 Each entry says why it matters and where it touches. Every behaviour change
 lands in both templates, in a contract test and in a version bump (see
 [AGENTS.md](AGENTS.md)).
@@ -60,7 +60,7 @@ Open:
   host. A harness hook could only pattern-match command lines (see
   [README.md](README.md)).
 - **The VM suite in CI** (GitHub or elsewhere): `tests/vm/` stays
-  local-only; it passed on all six environments on 2026-12-20. Ubuntu
+  local-only; it passed on all six environments on 2026-12-22. Ubuntu
   24.04 is not added (little over Debian 13).
 - **Enforcing the firewall no-auto-accept rule in preflight**: a path-based
   check would miss runtime `nft`/`ip` changes.

@@ -146,7 +146,7 @@ anyway.
 See [AGENTS.md](AGENTS.md). Contract tests run both templates against
 stub `systemctl`/`systemd-run` in CI, BusyBox and an OpenWrt root
 filesystem included. A local VM suite (`tests/vm/`) boots real guests under
-QEMU/KVM and checks reboots, timers and boot hooks on:
+QEMU/KVM and checks reboots, crashes, timers and boot hooks on:
 
 | Environment | Init, boot hook | Templates | Scope |
 | --- | --- | --- | --- |
