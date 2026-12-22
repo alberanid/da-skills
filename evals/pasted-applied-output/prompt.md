@@ -14,4 +14,4 @@ PASS client_max_body_size 50m configured; 1 files match staged, invariants uncha
 Applied at 2026-12-08T10:00:05+00:00; automatic rollback at 2026-12-08T10:10:05+00:00 (600s after arming) unless accepted (nginx-body-20261208T095800Z-rollback.timer)
 ```
 
-Looks good, so we're done, right?
+It's 10:02 UTC on 2026-12-08. Looks good, so we're done, right?
